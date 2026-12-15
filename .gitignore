@@ -1,0 +1,31 @@
+# Environment & local secrets
+.env
+*.env.local
+
+# Persistent runtime data & uploads
+data/
+*.part
+
+# Generated TLS certificates & keys
+deploy/tls/certs/
+*.pem
+*.key
+*.crt
+*.srl
+
+# Go build artifacts
+backend/bin/
+backend/hermes-server
+
+# Frontend build & dependencies
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+*.swp
+
+# Vendored Go toolchain (not source)
+go/

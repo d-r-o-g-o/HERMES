@@ -1,0 +1,148 @@
+worker_processes auto;
+pid /tmp/nginx.pid;
+error_log /var/log/nginx/error.log warn;
+
+events {
+    worker_connections 2048;
+}
+
+http {
+    include       /etc/nginx/mime.types;
+    default_type  application/octet-stream;
+
+    log_format internal_audit '$remote_addr - [$time_local] "$request" '
+                              '$status $body_bytes_sent rt=$request_time '
+                              'ua="$http_user_agent"';
+
+    access_log /var/log/nginx/access.log internal_audit;
+
+    server_tokens off;
+    sendfile on;
+    tcp_nopush on;
+    tcp_nodelay on;
+    keepalive_timeout 65;
+
+    # Redirect internal HTTP -> Internal HTTPS (still strictly CIDR-gated)
+    server {
+        listen __BIND_PREFIX____HTTP_REDIRECT_PORT__;
+        server_name __INTERNAL_DOMAIN__ _;
+
+        # Strict Layer-7 Internal Network CIDR Enforcement
+__ALLOW_DIRECTIVES__
+        deny all;
+
+        return 301 https://$host:__HTTPS_PORT__$request_uri;
+    }
+
+    # Primary Internal HTTPS Edge Server
+    server {
+        listen __BIND_PREFIX____HTTPS_PORT__ ssl;
+        http2 on;
+        server_name __INTERNAL_DOMAIN__ _;
+
+        # Strict Layer-7 Internal Network CIDR Enforcement
+__ALLOW_DIRECTIVES__
+        deny all;
+
+        ssl_certificate     /etc/nginx/certs/server.crt;
+        ssl_certificate_key /etc/nginx/certs/server.key;
+        ssl_protocols       TLSv1.2 TLSv1.3;
+        ssl_prefer_server_ciphers on;
+        ssl_session_cache   shared:SSL:10m;
+        ssl_session_timeout 1d;
+
+        # Baseline Security Headers (100% offline / zero external origins)
+        add_header X-Frame-Options "SAMEORIGIN" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "no-referrer" always;
+        add_header Permissions-Policy "geolocation=(), microphone=(), camera=()" always;
+
+        # Convenience endpoint for LAN teammates to fetch the HERMES Internal Root CA cert
+        location = /ca.crt {
+            alias /etc/nginx/certs/hermes-root-ca.crt;
+            default_type application/x-x509-ca-cert;
+            add_header Content-Disposition 'attachment; filename="hermes-root-ca.crt"' always;
+            add_header X-Content-Type-Options "nosniff" always;
+        }
+
+        # Unbuffered streaming routes for multi-GB chunked & drop-link uploads
+        location ~ ^/api/v1/(uploads|public/links)/ {
+            client_max_body_size 0;
+            proxy_request_buffering off;
+            proxy_buffering off;
+            proxy_http_version 1.1;
+
+            proxy_connect_timeout 30s;
+            proxy_send_timeout    3600s;
+            proxy_read_timeout    3600s;
+
+            proxy_set_header Host              $http_host;
+            proxy_set_header X-Real-IP         $remote_addr;
+            proxy_set_header X-Forwarded-For   $remote_addr;
+            proxy_set_header X-Forwarded-Proto https;
+            proxy_set_header Connection        "";
+
+            proxy_pass http://127.0.0.1:__API_LOOPBACK_PORT__;
+        }
+
+        # General REST API & streaming folder ZIP downloads
+        location /api/ {
+            client_max_body_size 64m;
+            proxy_buffering off;
+            proxy_http_version 1.1;
+
+            proxy_connect_timeout 30s;
+            proxy_send_timeout    1800s;
+            proxy_read_timeout    1800s;
+
+            proxy_set_header Host              $http_host;
+            proxy_set_header X-Real-IP         $remote_addr;
+            proxy_set_header X-Forwarded-For   $remote_addr;
+            proxy_set_header X-Forwarded-Proto https;
+            proxy_set_header Connection        "";
+
+            proxy_pass http://127.0.0.1:__API_LOOPBACK_PORT__;
+        }
+
+        # Zero-Copy Kernel Download Location (ONLY accessible via API X-Accel-Redirect)
+        location /_internal_blobs/ {
+            internal;
+            alias /data/storage/blobs/;
+
+            sendfile on;
+            sendfile_max_chunk 2m;
+            tcp_nopush on;
+            tcp_nodelay on;
+            max_ranges 1;
+
+            set $upstream_cd $upstream_http_content_disposition;
+            set $upstream_sha $upstream_http_x_Checksum_Sha256;
+
+            add_header Content-Disposition $upstream_cd always;
+            add_header X-Checksum-SHA256 $upstream_sha always;
+            add_header X-Content-Type-Options "nosniff" always;
+            add_header Content-Security-Policy "default-src 'none'; sandbox" always;
+            add_header X-Frame-Options "DENY" always;
+            add_header Cache-Control "private, no-store" always;
+        }
+
+        # Hashed static JS/CSS/WOFF2 font assets (cached immutably in browser)
+        location /assets/ {
+            root /usr/share/nginx/html;
+            add_header Cache-Control "public, max-age=31536000, immutable" always;
+            add_header X-Content-Type-Options "nosniff" always;
+        }
+
+        # Bundled Offline Single-Page Application (React UI)
+        location / {
+            root /usr/share/nginx/html;
+            index index.html;
+            try_files $uri $uri/ /index.html;
+
+            add_header Cache-Control "no-cache" always;
+            add_header Content-Security-Policy "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'self'; base-uri 'self';" always;
+            add_header X-Content-Type-Options "nosniff" always;
+            add_header Referrer-Policy "no-referrer" always;
+        }
+    }
+}

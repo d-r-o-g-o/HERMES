@@ -1,0 +1,96 @@
+name: hermes
+
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: hermes_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-hermes}
+      POSTGRES_USER: ${POSTGRES_USER:-hermes}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_hermes_db_secret_2026}
+    volumes:
+      - ${HOST_PGDATA_PATH:-./data/postgres}:/var/lib/postgresql/data
+    networks:
+      - db_internal_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-hermes} -d $${POSTGRES_DB:-hermes}"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: hermes_api
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      LISTEN_ADDR: ":8080"
+      DATABASE_URL: "postgres://${POSTGRES_USER:-hermes}:${POSTGRES_PASSWORD:-change_me_hermes_db_secret_2026}@db:5432/${POSTGRES_DB:-hermes}?sslmode=disable"
+      STORAGE_ROOT: "/data/storage"
+      ALLOWED_CIDRS: "${ALLOWED_CIDRS:-127.0.0.0/8,172.16.0.0/23,10.44.44.0/24,10.88.88.0/24,192.168.0.0/16}"
+      UPLOAD_CHUNK_SIZE_MB: "${UPLOAD_CHUNK_SIZE_MB:-16}"
+      MAX_UPLOAD_SIZE_GB: "${MAX_UPLOAD_SIZE_GB:-50}"
+      STAGING_EXPIRY_HOURS: "${STAGING_EXPIRY_HOURS:-24}"
+      TRASH_RETENTION_DAYS: "${TRASH_RETENTION_DAYS:-30}"
+      DEFAULT_USER_QUOTA_GB: "${DEFAULT_USER_QUOTA_GB:-50}"
+      BOOTSTRAP_ADMIN_USERNAME: "${BOOTSTRAP_ADMIN_USERNAME:-admin}"
+      BOOTSTRAP_ADMIN_EMAIL: "${BOOTSTRAP_ADMIN_EMAIL:-admin@hermes.lan}"
+      BOOTSTRAP_ADMIN_PASSWORD: "${BOOTSTRAP_ADMIN_PASSWORD:-ChangeMeOnFirstLogin!2026}"
+      BOOTSTRAP_FORCE_PASSWORD_CHANGE: "${BOOTSTRAP_FORCE_PASSWORD_CHANGE:-true}"
+      APP_SECRET_KEY: "${APP_SECRET_KEY:-hermes_default_dev_secret_change_in_env_2026}"
+      SESSION_TTL_HOURS: "${SESSION_TTL_HOURS:-24}"
+      SECURE_COOKIES: "${SECURE_COOKIES:-true}"
+      TRUST_PROXY_LOOPBACK: "true"
+      TRUSTED_PROXY_CIDRS: "127.0.0.0/8,::1/128,172.30.254.0/29"
+    ports:
+      # Bound strictly to host loopback so ONLY host Nginx can talk to the API
+      - "127.0.0.1:${API_LOOPBACK_PORT:-18080}:8080"
+    volumes:
+      - ${HOST_STORAGE_PATH:-./data/storage}:/data/storage
+    networks:
+      - db_internal_net
+      - api_loopback_net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/api/v1/healthz >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+  proxy:
+    build:
+      context: .
+      dockerfile: deploy/nginx/Dockerfile
+    container_name: hermes_proxy
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    # Host network mode guarantees Nginx receives 100% authentic OS socket peer IPs
+    # across LAN and WireGuard VPN interfaces with zero Docker NAT IP masquerading.
+    network_mode: host
+    environment:
+      BIND_IP: "${BIND_IP:-}"
+      HTTPS_PORT: "${HTTPS_PORT:-8443}"
+      HTTP_REDIRECT_PORT: "${HTTP_REDIRECT_PORT:-8088}"
+      INTERNAL_DOMAIN: "${INTERNAL_DOMAIN:-hermes.internal.lan}"
+      ALLOWED_CIDRS: "${ALLOWED_CIDRS:-127.0.0.0/8,172.16.0.0/23,10.44.44.0/24,10.88.88.0/24,192.168.0.0/16}"
+      API_LOOPBACK_PORT: "${API_LOOPBACK_PORT:-18080}"
+    volumes:
+      - ./deploy/tls/certs:/etc/nginx/certs
+      # Read-only blob mount for zero-copy X-Accel-Redirect kernel sendfile downloads
+      - ${HOST_STORAGE_PATH:-./data/storage}/blobs:/data/storage/blobs:ro
+
+networks:
+  db_internal_net:
+    driver: bridge
+    internal: true
+  api_loopback_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.254.0/29

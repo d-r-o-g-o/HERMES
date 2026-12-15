@@ -1,0 +1,120 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    font-family: 'Geist Variable', ui-sans-serif, system-ui, sans-serif;
+    font-feature-settings: 'ss01' 1, 'cv11' 1;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+    color-scheme: dark;
+  }
+
+  body {
+    font-size: 15px;
+    line-height: 1.55;
+    letter-spacing: -0.006em;
+    color: #e7e7ea;
+    /* Layered background: deep graphite base + soft directional light so the
+       UI reads with depth instead of a single flat navy-black. */
+    background-color: #09090c;
+    background-image:
+      radial-gradient(1200px 620px at 12% -8%, rgba(99, 102, 241, 0.10), transparent 60%),
+      radial-gradient(1000px 560px at 100% 0%, rgba(56, 189, 248, 0.06), transparent 55%),
+      radial-gradient(900px 700px at 50% 120%, rgba(129, 140, 248, 0.05), transparent 60%);
+    background-attachment: fixed;
+    min-height: 100vh;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    letter-spacing: -0.022em;
+    color: #f5f5f7;
+  }
+
+  code,
+  pre,
+  kbd,
+  .font-mono {
+    font-family: 'Geist Mono Variable', ui-monospace, monospace;
+    letter-spacing: -0.01em;
+  }
+
+  td,
+  th,
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  ::selection {
+    background: rgba(99, 102, 241, 0.35);
+  }
+
+  ::-webkit-scrollbar {
+    width: 11px;
+    height: 11px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: #2b2b33;
+    border-radius: 9999px;
+    border: 3px solid transparent;
+    background-clip: padding-box;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: #3b3b45;
+    background-clip: padding-box;
+  }
+}
+
+@layer components {
+  .btn {
+    @apply inline-flex items-center justify-center gap-2 h-9 px-3.5 rounded-lg text-[13px] font-medium transition-all duration-150 select-none disabled:opacity-40 disabled:pointer-events-none;
+  }
+  .btn-primary {
+    @apply btn bg-indigo-500 text-white hover:bg-indigo-400 shadow-glow;
+  }
+  .btn-secondary {
+    @apply btn bg-white/[0.06] text-slate-100 border border-white/[0.08] hover:bg-white/[0.1] hover:border-white/[0.14];
+  }
+  .btn-ghost {
+    @apply btn text-slate-300 hover:text-white hover:bg-white/[0.06];
+  }
+  .icon-btn {
+    @apply inline-flex items-center justify-center w-8 h-8 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.07] transition-colors;
+  }
+  .panel {
+    @apply rounded-xl border border-white/[0.07] shadow-card;
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.025), rgba(255, 255, 255, 0) 40%), #141418;
+  }
+  .kbd {
+    @apply inline-flex items-center h-5 px-1.5 rounded border border-white/10 bg-white/[0.04] font-mono text-[10.5px] text-slate-400;
+  }
+
+  /* Elevated surface with a top light-edge — used for the sidebar, header,
+     cards and tables to create a clear hierarchy above the page background. */
+  .surface {
+    background:
+      linear-gradient(180deg, rgba(255, 255, 255, 0.04), rgba(255, 255, 255, 0) 120px),
+      rgba(20, 20, 24, 0.82);
+    backdrop-filter: blur(12px) saturate(140%);
+    -webkit-backdrop-filter: blur(12px) saturate(140%);
+  }
+  .surface-raised {
+    background:
+      linear-gradient(180deg, rgba(255, 255, 255, 0.05), rgba(255, 255, 255, 0) 40%),
+      #16161b;
+    box-shadow:
+      0 1px 0 0 rgba(255, 255, 255, 0.05) inset,
+      0 12px 32px -14px rgba(0, 0, 0, 0.8);
+  }
+  .nav-item {
+    @apply relative w-full px-3 py-2 rounded-lg flex items-center gap-2.5 text-[13.5px] font-medium transition-colors;
+  }
+}

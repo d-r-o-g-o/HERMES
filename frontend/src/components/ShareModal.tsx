@@ -4,6 +4,7 @@ import type { ShareTarget } from '../actions';
 import { apiFetch, ApiError } from '../api/client';
 import type { ShareEntry, ShareLinkEntry } from '../types';
 import { copyToClipboard, formatCountdown } from '../utils/format';
+import { DEFAULT_LINK_HOURS } from '../utils/prefs';
 import { CustomSelect, type SelectOption } from './CustomSelect';
 import { DataTable } from './DataTable';
 import { useFeedback } from './Feedback';
@@ -48,7 +49,13 @@ interface ShareModalProps {
   onUpdated: () => void;
 }
 
-export const ShareModal: React.FC<ShareModalProps> = ({ target, initialTab, defaultExpiryHours, onClose, onUpdated }) => {
+export const ShareModal: React.FC<ShareModalProps> = ({
+  target,
+  initialTab,
+  defaultExpiryHours = DEFAULT_LINK_HOURS,
+  onClose,
+  onUpdated,
+}) => {
   const { confirm, toast } = useFeedback();
   const isFolder = target.node_type === 'folder';
   const emptyLink: LinkSettings = {
@@ -56,7 +63,7 @@ export const ShareModal: React.FC<ShareModalProps> = ({ target, initialTab, defa
     password: '',
     maxDownloads: '',
     expiresHours: defaultExpiryHours ? String(defaultExpiryHours) : '',
-    requireAuth: false,
+    requireAuth: true,
   };
 
   const [tab, setTab] = useState(initialTab);
@@ -132,7 +139,7 @@ export const ShareModal: React.FC<ShareModalProps> = ({ target, initialTab, defa
           require_auth: link.requireAuth,
           password: link.password,
           max_downloads: link.maxDownloads ? Number(link.maxDownloads) : undefined,
-          expires_in_hours: link.expiresHours ? Number(link.expiresHours) : undefined,
+          expires_in_hours: link.expiresHours ? Number(link.expiresHours) : 0,
         }),
       });
       setLink(emptyLink);

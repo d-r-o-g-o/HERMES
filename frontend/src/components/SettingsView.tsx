@@ -3,7 +3,7 @@ import { Camera, Download } from 'lucide-react';
 import { apiFetch, ApiError } from '../api/client';
 import type { ConflictPolicy, SessionEntry, User } from '../types';
 import { formatDateTime, formatRelative } from '../utils/format';
-import type { Prefs } from '../utils/prefs';
+import { DEFAULT_LINK_HOURS, type Prefs } from '../utils/prefs';
 import { CustomSelect } from './CustomSelect';
 import { DataTable } from './DataTable';
 import { useFeedback } from './Feedback';
@@ -318,8 +318,8 @@ export const SettingsView: React.FC<{
             <div>
               <span className="field-label">Default Internal Link Expiry</span>
               <CustomSelect
-                value={String(prefs.linkExpiryHours || 0)}
-                onChange={(v) => onPrefs({ ...prefs, linkExpiryHours: Number(v) || undefined })}
+                value={String(prefs.linkExpiryHours ?? DEFAULT_LINK_HOURS)}
+                onChange={(v) => onPrefs({ ...prefs, linkExpiryHours: Number(v) })}
                 ariaLabel="Default internal link expiry"
                 options={[
                   { value: '0', label: 'Never' },

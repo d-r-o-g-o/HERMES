@@ -3,8 +3,11 @@ import type { ConflictPolicy } from '../types';
 /** Transfer preferences kept in this browser only; the server has no per-user equivalent. */
 export interface Prefs {
   conflictPolicy?: ConflictPolicy;
+  /** 0 means never; unset means DEFAULT_LINK_HOURS. */
   linkExpiryHours?: number;
 }
+
+export const DEFAULT_LINK_HOURS = 7 * 24;
 
 const KEY = 'hermes.prefs';
 

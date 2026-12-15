@@ -9,9 +9,10 @@ import { Alert, BrandMark, CopyButton, FileTile, Spinner, Wordmark } from './ui'
 
 interface PublicLinkPageProps {
   token: string;
+  onSignIn: () => void;
 }
 
-export const PublicLinkPage: React.FC<PublicLinkPageProps> = ({ token }) => {
+export const PublicLinkPage: React.FC<PublicLinkPageProps> = ({ token, onSignIn }) => {
   const [password, setPassword] = useState('');
   const [submittedPassword, setSubmittedPassword] = useState('');
   const [needPassword, setNeedPassword] = useState(false);
@@ -40,9 +41,9 @@ export const PublicLinkPage: React.FC<PublicLinkPageProps> = ({ token }) => {
       setData(res);
     } catch (err) {
       if (err instanceof ApiError) {
-        if (err.code === 'LINK_PASSWORD_REQUIRED' || err.code === 'LINK_PASSWORD_INVALID') {
+        if (err.code === 'LINK_PASSWORD_REQUIRED' || err.code === 'LINK_PASSWORD_INVALID' || err.code === 'LINK_RATE_LIMITED') {
           setNeedPassword(true);
-          if (err.code === 'LINK_PASSWORD_INVALID') setError('Incorrect link password');
+          if (err.code !== 'LINK_PASSWORD_REQUIRED') setError(err.message);
         } else if (err.code === 'LINK_AUTH_REQUIRED') {
           setNeedAuth(true);
         } else {
@@ -63,7 +64,6 @@ export const PublicLinkPage: React.FC<PublicLinkPageProps> = ({ token }) => {
   const buildDownloadUrl = (fileId?: string) => {
     const params = new URLSearchParams();
     if (fileId) params.set('file_id', fileId);
-    if (submittedPassword) params.set('pw', submittedPassword);
     const q = params.toString();
     return `/api/v1/public/links/${encodeURIComponent(token)}/download${q ? `?${q}` : ''}`;
   };
@@ -127,9 +127,9 @@ export const PublicLinkPage: React.FC<PublicLinkPageProps> = ({ token }) => {
               <ShieldAlert className="w-9 h-9 mx-auto text-warn" />
               <h1 className="mt-4 text-lg font-semibold text-ink">Sign in to open this link</h1>
               <p className="mt-1.5 mb-5 text-sm text-ink-sub">The sender limited it to people with a HERMES account.</p>
-              <a href="/" className="btn-primary">
+              <button type="button" onClick={onSignIn} className="btn-primary">
                 Sign In
-              </a>
+              </button>
             </div>
           ) : needPassword ? (
             <form

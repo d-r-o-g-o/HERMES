@@ -60,10 +60,10 @@ const LinkSettingsModal: React.FC<{
           expiryLabel="New expiry (hours from now)"
           passwordField={
             <label className="block">
-              <span className="field-label">{link.has_password ? 'New password' : 'Password'}</span>
+              <span className="field-label">{link.has_password ? 'New password' : 'Password'} (min 8 characters)</span>
               <PasswordInput
                 value={form.password}
-                minLength={4}
+                minLength={8}
                 autoComplete="new-password"
                 placeholder={link.has_password && passwordMode === 'keep' ? 'Unchanged' : 'None'}
                 onChange={(e) => setForm({ ...form, password: e.target.value })}

@@ -4,7 +4,6 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -23,50 +22,16 @@ type Service struct {
 	pool    *pgxpool.Pool
 	cfg     *config.Config
 	auditor *audit.Logger
-
-	mu       sync.Mutex
-	attempts map[string][]time.Time
+	logins  *security.AttemptLimiter
 }
 
 func NewService(pool *pgxpool.Pool, cfg *config.Config, auditor *audit.Logger) *Service {
 	return &Service{
-		pool:     pool,
-		cfg:      cfg,
-		auditor:  auditor,
-		attempts: make(map[string][]time.Time),
+		pool:    pool,
+		cfg:     cfg,
+		auditor: auditor,
+		logins:  security.NewAttemptLimiter(5*time.Minute, 12, 20),
 	}
-}
-
-func (s *Service) checkLoginRateLimit(ip string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	now := time.Now()
-	cutoff := now.Add(-5 * time.Minute)
-	if len(s.attempts) > 4096 {
-		s.attempts = make(map[string][]time.Time)
-	}
-
-	recent := s.attempts[ip][:0]
-	for _, ts := range s.attempts[ip] {
-		if ts.After(cutoff) {
-			recent = append(recent, ts)
-		}
-	}
-	s.attempts[ip] = recent
-	return len(recent) < 12 // Max 12 failed attempts per IP in 5 minutes
-}
-
-func (s *Service) recordFailedAttempt(ip string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.attempts[ip] = append(s.attempts[ip], time.Now())
-}
-
-func (s *Service) clearFailedAttempts(ip string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.attempts, ip)
 }
 
 type loginRequest struct {
@@ -76,11 +41,6 @@ type loginRequest struct {
 
 func (s *Service) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	ip := middleware.ClientIP(r.Context())
-	if !s.checkLoginRateLimit(ip) {
-		httputil.WriteError(w, http.StatusTooManyRequests, "RATE_LIMITED", "Too many failed sign-in attempts. Please wait 5 minutes.")
-		return
-	}
-
 	var req loginRequest
 	if err := httputil.DecodeJSON(w, r, &req, 16*1024); err != nil {
 		httputil.WriteError(w, http.StatusBadRequest, "INVALID_JSON", "Invalid login payload")
@@ -104,20 +64,31 @@ func (s *Service) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		usedBytes    int64
 		isActive     bool
 		mustChange   bool
+		lastLoginIP  *string
 	)
 
 	err := s.pool.QueryRow(r.Context(), `
 		SELECT
 			id, username, email, display_name, password_hash,
-			role, quota_bytes, used_bytes, is_active, must_change_password
+			role, quota_bytes, used_bytes, is_active, must_change_password, last_login_ip
 		FROM users
 		WHERE LOWER(username) = $1 OR LOWER(email) = $1
 	`, ident).Scan(
 		&userID, &username, &email, &displayName, &passwordHash,
-		&role, &quotaBytes, &usedBytes, &isActive, &mustChange,
+		&role, &quotaBytes, &usedBytes, &isActive, &mustChange, &lastLoginIP,
 	)
+
+	// Unknown names are limited the same way, so the limit does not reveal which accounts exist.
+	target := "unknown:" + ident
+	if err == nil {
+		target = userID.String()
+	}
+	if !s.logins.Reserve(ip, target, lastLoginIP != nil && *lastLoginIP == ip) {
+		httputil.WriteError(w, http.StatusTooManyRequests, "RATE_LIMITED", "Too many failed sign-in attempts. Please wait 5 minutes.")
+		return
+	}
+
 	if err != nil {
-		s.recordFailedAttempt(ip)
 		s.auditor.Record(r.Context(), audit.Event{
 			ActorUsername: ident,
 			IPAddress:     ip,
@@ -133,7 +104,6 @@ func (s *Service) HandleLogin(w http.ResponseWriter, r *http.Request) {
 
 	ok, err := security.VerifyPassword(req.Password, passwordHash)
 	if err != nil || !ok {
-		s.recordFailedAttempt(ip)
 		s.auditor.Record(r.Context(), audit.Event{
 			ActorUserID:   &userID,
 			ActorUsername: username,
@@ -154,7 +124,7 @@ func (s *Service) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.clearFailedAttempts(ip)
+	s.logins.Succeed(ip, target)
 
 	rawSessionToken, err := security.GenerateRandomToken(32)
 	if err != nil {

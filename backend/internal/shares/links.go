@@ -98,11 +98,13 @@ func (s *Service) HandleListMyShareLinks(w http.ResponseWriter, r *http.Request)
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{"links": links})
 }
 
+// createShareLinkRequest is strict unless told otherwise: a link needs sign-in unless
+// require_auth is false, and lasts 7 days unless expires_in_hours is set (0 = no expiry).
 type createShareLinkRequest struct {
 	NodeID         uuid.UUID `json:"node_id"`
 	Label          string    `json:"label"`
 	Permission     string    `json:"permission"` // "viewer" | "uploader"
-	RequireAuth    bool      `json:"require_auth"`
+	RequireAuth    *bool     `json:"require_auth"`
 	Password       string    `json:"password"`
 	MaxDownloads   *int      `json:"max_downloads"`
 	ExpiresInHours *int      `json:"expires_in_hours"`
@@ -142,8 +144,8 @@ func (s *Service) HandleCreateShareLink(w http.ResponseWriter, r *http.Request) 
 
 	var pwHash *string
 	if strings.TrimSpace(req.Password) != "" {
-		if len(req.Password) < 4 {
-			httputil.WriteError(w, http.StatusBadRequest, "WEAK_LINK_PASSWORD", "Link password must be at least 4 characters")
+		if len(req.Password) < minLinkPasswordLen {
+			httputil.WriteError(w, http.StatusBadRequest, "WEAK_LINK_PASSWORD", "Link password must be at least 8 characters")
 			return
 		}
 		// Pad short link passcodes before Argon2id hashing
@@ -161,9 +163,19 @@ func (s *Service) HandleCreateShareLink(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	requireAuth := req.RequireAuth == nil || *req.RequireAuth
+
+	hours := defaultLinkHours
+	if req.ExpiresInHours != nil {
+		hours = *req.ExpiresInHours
+	}
+	if hours < 0 {
+		httputil.WriteError(w, http.StatusBadRequest, "INVALID_EXPIRY", "expires_in_hours cannot be negative")
+		return
+	}
 	var expiresAt *time.Time
-	if req.ExpiresInHours != nil && *req.ExpiresInHours > 0 {
-		t := time.Now().Add(time.Duration(*req.ExpiresInHours) * time.Hour)
+	if hours > 0 {
+		t := time.Now().Add(time.Duration(hours) * time.Hour)
 		expiresAt = &t
 	}
 
@@ -182,7 +194,7 @@ func (s *Service) HandleCreateShareLink(w http.ResponseWriter, r *http.Request) 
 		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, TRUE, $9)
 		RETURNING id, created_at
 	`,
-		node.ID, token, strings.TrimSpace(req.Label), perm, req.RequireAuth,
+		node.ID, token, strings.TrimSpace(req.Label), perm, requireAuth,
 		pwHash, req.MaxDownloads, expiresAt, p.UserID,
 	).Scan(&linkID, &createdAt)
 	if err != nil {
@@ -203,9 +215,10 @@ func (s *Service) HandleCreateShareLink(w http.ResponseWriter, r *http.Request) 
 			"link_id":       linkID,
 			"token":         token,
 			"permission":    perm,
-			"require_auth":  req.RequireAuth,
+			"require_auth":  requireAuth,
 			"has_password":  pwHash != nil,
 			"max_downloads": req.MaxDownloads,
+			"expires_at":    expiresAt,
 		},
 	})
 
@@ -217,7 +230,7 @@ func (s *Service) HandleCreateShareLink(w http.ResponseWriter, r *http.Request) 
 		"token":          token,
 		"label":          strings.TrimSpace(req.Label),
 		"permission":     perm,
-		"require_auth":   req.RequireAuth,
+		"require_auth":   requireAuth,
 		"has_password":   pwHash != nil,
 		"max_downloads":  req.MaxDownloads,
 		"download_count": 0,
@@ -344,7 +357,8 @@ func (s *Service) validatePublicLinkRequest(w http.ResponseWriter, r *http.Reque
 	}
 
 	if rl.RequireAuth {
-		if _, authed := middleware.CurrentPrincipal(r.Context()); !authed {
+		// Someone still on a temporary password has to replace it first, as everywhere else.
+		if p, authed := middleware.CurrentPrincipal(r.Context()); !authed || p.MustChangePassword {
 			httputil.WriteJSON(w, http.StatusUnauthorized, httputil.ErrorResponse{
 				Error:   "Please sign in to your internal account to access this link",
 				Code:    "LINK_AUTH_REQUIRED",
@@ -354,17 +368,20 @@ func (s *Service) validatePublicLinkRequest(w http.ResponseWriter, r *http.Reque
 		}
 	}
 
-	if rl.PasswordHash != nil {
+	if rl.PasswordHash != nil && !s.hasLinkAccess(r, &rl) {
+		// Accepted in a header only: a password in the address would end up in server logs.
 		suppliedPW := r.Header.Get("X-Link-Password")
-		if suppliedPW == "" {
-			suppliedPW = r.URL.Query().Get("pw")
-		}
 		if suppliedPW == "" {
 			httputil.WriteJSON(w, http.StatusUnauthorized, httputil.ErrorResponse{
 				Error:   "This internal link is protected by a password",
 				Code:    "LINK_PASSWORD_REQUIRED",
 				Details: map[string]any{"require_password": true},
 			})
+			return nil, false
+		}
+		ip, target := middleware.ClientIP(r.Context()), rl.LinkID.String()
+		if !s.linkPasswords.Reserve(ip, target, false) {
+			httputil.WriteError(w, http.StatusTooManyRequests, "LINK_RATE_LIMITED", "Too many wrong passwords. Please wait 5 minutes.")
 			return nil, false
 		}
 		ok, err := security.VerifyPassword("hermes_link_pw:"+suppliedPW, *rl.PasswordHash)
@@ -375,6 +392,8 @@ func (s *Service) validatePublicLinkRequest(w http.ResponseWriter, r *http.Reque
 			httputil.WriteError(w, http.StatusUnauthorized, "LINK_PASSWORD_INVALID", "Incorrect link password")
 			return nil, false
 		}
+		s.linkPasswords.Succeed(ip, target)
+		s.grantLinkAccess(w, &rl)
 	}
 
 	return &rl, true

@@ -15,6 +15,7 @@ import (
 	"hermes/backend/internal/config"
 	"hermes/backend/internal/httputil"
 	"hermes/backend/internal/middleware"
+	"hermes/backend/internal/security"
 	"hermes/backend/internal/storage"
 	"hermes/backend/internal/vfs"
 )
@@ -27,6 +28,8 @@ type Service struct {
 	resolver *access.Resolver
 	vfsSvc   *vfs.Service
 	auditor  *audit.Logger
+
+	linkPasswords *security.AttemptLimiter
 }
 
 func NewService(
@@ -46,6 +49,8 @@ func NewService(
 		resolver: resolver,
 		vfsSvc:   vfsSvc,
 		auditor:  auditor,
+
+		linkPasswords: security.NewAttemptLimiter(5*time.Minute, 12, 30),
 	}
 }
 

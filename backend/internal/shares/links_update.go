@@ -77,8 +77,8 @@ func (s *Service) HandleUpdateShareLink(w http.ResponseWriter, r *http.Request) 
 	if req.Password != nil {
 		if strings.TrimSpace(*req.Password) == "" {
 			pwHash = nil
-		} else if len(*req.Password) < 4 {
-			httputil.WriteError(w, http.StatusBadRequest, "WEAK_LINK_PASSWORD", "Link password must be at least 4 characters")
+		} else if len(*req.Password) < minLinkPasswordLen {
+			httputil.WriteError(w, http.StatusBadRequest, "WEAK_LINK_PASSWORD", "Link password must be at least 8 characters")
 			return
 		} else {
 			hashed, err := security.HashPassword("hermes_link_pw:" + *req.Password)

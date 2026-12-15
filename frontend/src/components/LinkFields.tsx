@@ -25,10 +25,10 @@ export const LinkFields: React.FC<{
       </label>
       {passwordField || (
         <label className="block">
-          <span className="field-label">Password</span>
+          <span className="field-label">Password (min 8 characters)</span>
           <PasswordInput
             value={value.password}
-            minLength={4}
+            minLength={8}
             autoComplete="new-password"
             onChange={(e) => set({ password: e.target.value })}
             placeholder="None"

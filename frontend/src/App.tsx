@@ -7,9 +7,24 @@ import { BrandMark } from './components/ui';
 import { Workspace } from './components/Workspace';
 import type { MeResponse } from './types';
 
-export const App: React.FC = () => {
+const sharedLinkToken = () => {
   const [head, token] = window.location.pathname.split('/').filter(Boolean);
-  return <FeedbackProvider>{head === 's' && token ? <PublicLinkPage token={token} /> : <Session />}</FeedbackProvider>;
+  return head === 's' ? token : undefined;
+};
+
+export const App: React.FC = () => {
+  const [signingIn, setSigningIn] = useState(false);
+  const token = sharedLinkToken();
+  return (
+    <FeedbackProvider>
+      {token && !signingIn ? (
+        <PublicLinkPage token={token} onSignIn={() => setSigningIn(true)} />
+      ) : (
+        // Signing in from a shared link returns to that link.
+        <Session onSignedIn={token ? () => setSigningIn(false) : undefined} />
+      )}
+    </FeedbackProvider>
+  );
 };
 
 const LAST_USER_KEY = 'hermes.lastUser';
@@ -25,14 +40,14 @@ const resetAddress = () => window.history.replaceState(null, '', '/files');
 function startFreshForNewUser(userId: string) {
   try {
     const last = window.sessionStorage.getItem(LAST_USER_KEY);
-    if (last && last !== userId) resetAddress();
+    if (last && last !== userId && !sharedLinkToken()) resetAddress();
     window.sessionStorage.setItem(LAST_USER_KEY, userId);
   } catch {
     // Storage can be unavailable (private mode); signing out still resets the address.
   }
 }
 
-const Session: React.FC = () => {
+const Session: React.FC<{ onSignedIn?: () => void }> = ({ onSignedIn }) => {
   const [booting, setBooting] = useState(true);
   const [me, setMe] = useState<MeResponse | null>(null);
 
@@ -59,13 +74,18 @@ const Session: React.FC = () => {
     void refreshSession();
   }, [refreshSession]);
 
+  const ready = me !== null && !me.user.must_change_password;
+  useEffect(() => {
+    if (ready) onSignedIn?.();
+  }, [ready, onSignedIn]);
+
   const logout = useCallback(async () => {
     await apiFetch('/api/v1/auth/logout', { method: 'POST' }).catch(() => undefined);
     resetAddress();
     signOutLocally();
   }, [signOutLocally]);
 
-  if (booting) {
+  if (booting || (ready && onSignedIn)) {
     return (
       <div className="min-h-screen flex items-center justify-center" role="status" aria-label="Connecting to HERMES">
         <BrandMark size={40} className="animate-pulse" />

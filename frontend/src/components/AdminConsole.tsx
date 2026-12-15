@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { ChevronDown, Plus, Search, Trash2, UserPlus } from 'lucide-react';
+import { ChevronDown, KeyRound, Plus, Search, Trash2, UserPlus } from 'lucide-react';
 import { apiFetch, ApiError } from '../api/client';
 import type { AdminTab, Route } from '../router';
 import type { AdminGroup, AdminOverview, AdminUser, ConflictPolicy, RuntimeSettings, TeamDrive } from '../types';
@@ -34,6 +34,7 @@ interface AdminData {
   teamDrives: TeamDrive[];
   settings: RuntimeSettings;
   baselineCidrs: string;
+  defaultPasswordSet: boolean;
 }
 
 const TABS: Array<{ id: AdminTab; label: string }> = [
@@ -71,7 +72,9 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
         apiFetch<{ users: AdminUser[] }>('/api/v1/admin/users'),
         apiFetch<{ groups: AdminGroup[] }>('/api/v1/admin/groups'),
         apiFetch<{ team_drives: TeamDrive[] }>('/api/v1/team-drives'),
-        apiFetch<{ baseline_allowed_cidrs: string; settings: RuntimeSettings }>('/api/v1/admin/settings'),
+        apiFetch<{ baseline_allowed_cidrs: string; settings: RuntimeSettings; default_password_set: boolean }>(
+          '/api/v1/admin/settings'
+        ),
       ]);
       setData({
         overview,
@@ -80,6 +83,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
         teamDrives: drives.team_drives || [],
         settings: settings.settings,
         baselineCidrs: settings.baseline_allowed_cidrs,
+        defaultPasswordSet: settings.default_password_set,
       });
       setError('');
     } catch (err) {
@@ -150,6 +154,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
         <UsersTab
           users={data.users}
           defaultQuotaGiB={Math.max(1, Math.round(data.settings.default_user_quota_bytes / GIB))}
+          defaultPasswordSet={data.defaultPasswordSet}
           currentUserId={currentUserId}
           mutate={mutate}
           reload={load}
@@ -251,15 +256,17 @@ const Overview: React.FC<{ data: AdminOverview; onReload: () => Promise<void> }>
 const UsersTab: React.FC<{
   users: AdminUser[];
   defaultQuotaGiB: number;
+  defaultPasswordSet: boolean;
   currentUserId: string;
   mutate: Mutate;
   reload: () => Promise<void>;
   revision: number;
   onReviewFiles: (userId: string) => void;
-}> = ({ users, defaultQuotaGiB, currentUserId, mutate, reload, revision, onReviewFiles }) => {
+}> = ({ users, defaultQuotaGiB, defaultPasswordSet, currentUserId, mutate, reload, revision, onReviewFiles }) => {
   const { confirm, prompt } = useFeedback();
   const [query, setQuery] = useState('');
   const [provisioning, setProvisioning] = useState(false);
+  const [settingDefault, setSettingDefault] = useState(false);
   const [resetting, setResetting] = useState<AdminUser | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
@@ -314,10 +321,16 @@ const UsersTab: React.FC<{
             className="input !pl-9"
           />
         </div>
-        <button type="button" onClick={() => setProvisioning(true)} className="btn-primary">
-          <UserPlus className="w-4 h-4" />
-          Provision User
-        </button>
+        <div className="flex flex-wrap gap-2">
+          <button type="button" onClick={() => setSettingDefault(true)} className="btn-secondary">
+            <KeyRound className="w-4 h-4" />
+            {defaultPasswordSet ? 'Change Default Password' : 'Set Default Password'}
+          </button>
+          <button type="button" onClick={() => setProvisioning(true)} className="btn-primary">
+            <UserPlus className="w-4 h-4" />
+            Provision User
+          </button>
+        </div>
       </div>
 
       <DataTable
@@ -431,9 +444,20 @@ const UsersTab: React.FC<{
       {provisioning && (
         <ProvisionUserModal
           defaultQuotaGiB={defaultQuotaGiB}
+          defaultPasswordSet={defaultPasswordSet}
           onClose={() => setProvisioning(false)}
           onCreated={() => {
             setProvisioning(false);
+            void reload();
+          }}
+        />
+      )}
+      {settingDefault && (
+        <DefaultPasswordModal
+          isSet={defaultPasswordSet}
+          onClose={() => setSettingDefault(false)}
+          onSaved={() => {
+            setSettingDefault(false);
             void reload();
           }}
         />
@@ -443,13 +467,20 @@ const UsersTab: React.FC<{
   );
 };
 
-const ProvisionUserModal: React.FC<{ defaultQuotaGiB: number; onClose: () => void; onCreated: () => void }> = ({
+const ProvisionUserModal: React.FC<{
+  defaultQuotaGiB: number;
+  defaultPasswordSet: boolean;
+  onClose: () => void;
+  onCreated: () => void;
+}> = ({
   defaultQuotaGiB,
+  defaultPasswordSet,
   onClose,
   onCreated,
 }) => {
   const { toast } = useFeedback();
   const [form, setForm] = useState({ username: '', email: '', display: '', password: '', quota: String(defaultQuotaGiB), role: 'member' });
+  const [useDefault, setUseDefault] = useState(defaultPasswordSet);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const set = (patch: Partial<typeof form>) => setForm((f) => ({ ...f, ...patch }));
@@ -465,7 +496,7 @@ const ProvisionUserModal: React.FC<{ defaultQuotaGiB: number; onClose: () => voi
           username: form.username,
           email: form.email,
           display_name: form.display || form.username,
-          temporary_password: form.password,
+          ...(useDefault ? { use_default_password: true } : { temporary_password: form.password }),
           role: form.role,
           quota_bytes: Number(form.quota) * GIB,
           must_change_password: true,
@@ -495,16 +526,37 @@ const ProvisionUserModal: React.FC<{ defaultQuotaGiB: number; onClose: () => voi
           <span className="field-label">Email</span>
           <input type="email" required value={form.email} onChange={(e) => set({ email: e.target.value })} className="input" />
         </label>
-        <label className="block sm:col-span-2">
-          <span className="field-label">Temporary Password (min 8 characters)</span>
-          <PasswordInput
-            required
-            minLength={8}
-            autoComplete="new-password"
-            value={form.password}
-            onChange={(e) => set({ password: e.target.value })}
+        <label className="sm:col-span-2 flex items-start justify-between gap-4">
+          <span>
+            <span className="block text-sm font-medium text-ink">Use default password</span>
+            <span className="mt-0.5 block text-xs text-ink-sub">
+              {defaultPasswordSet
+                ? 'Turn off to give this user a custom password.'
+                : 'None set yet. Close this window and choose Set Default Password.'}
+            </span>
+          </span>
+          <input
+            type="checkbox"
+            role="switch"
+            className="switch"
+            aria-label="Use default password"
+            checked={useDefault}
+            disabled={!defaultPasswordSet}
+            onChange={(e) => setUseDefault(e.target.checked)}
           />
         </label>
+        {!useDefault && (
+          <label className="block sm:col-span-2">
+            <span className="field-label">Custom Password (min 8 characters)</span>
+            <PasswordInput
+              required
+              minLength={8}
+              autoComplete="new-password"
+              value={form.password}
+              onChange={(e) => set({ password: e.target.value })}
+            />
+          </label>
+        )}
         <label className="block">
           <span className="field-label">Quota (GiB)</span>
           <input type="number" min={1} required value={form.quota} onChange={(e) => set({ quota: e.target.value })} className="input" />
@@ -528,6 +580,65 @@ const ProvisionUserModal: React.FC<{ defaultQuotaGiB: number; onClose: () => voi
           <button type="submit" disabled={busy} className="btn-primary">
             {busy && <Spinner />}
             Create User
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+};
+
+const DefaultPasswordModal: React.FC<{ isSet: boolean; onClose: () => void; onSaved: () => void }> = ({
+  isSet,
+  onClose,
+  onSaved,
+}) => {
+  const { toast } = useFeedback();
+  const [password, setPassword] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      await apiFetch('/api/v1/admin/default-password', { method: 'PUT', body: JSON.stringify({ password }) });
+      toast('Default password saved');
+      onSaved();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to save the default password');
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal
+      title={isSet ? 'Change Default Password' : 'Set Default Password'}
+      subtitle="New users can start with it and must replace it at first sign-in. Existing users are not affected."
+      width={420}
+      onClose={onClose}
+    >
+      <form onSubmit={submit} className="space-y-4">
+        {error && <Alert>{error}</Alert>}
+        <label className="block">
+          <span className="field-label">Default Password (min 8 characters)</span>
+          <PasswordInput
+            autoFocus
+            required
+            minLength={8}
+            autoComplete="new-password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+          />
+        </label>
+        <p className="text-xs text-ink-sub">Keep a note of it: HERMES cannot show it again after you save.</p>
+        <div className="flex justify-end gap-2">
+          <button type="button" className="btn-secondary" onClick={onClose}>
+            Cancel
+          </button>
+          <button type="submit" disabled={busy} className="btn-primary">
+            {busy && <Spinner />}
+            Save Default Password
           </button>
         </div>
       </form>

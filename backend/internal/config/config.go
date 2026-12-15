@@ -55,7 +55,7 @@ func Load() (*Config, error) {
 		maxUploadGB = 1
 	}
 
-	defaultQuotaGB := getEnvInt64("DEFAULT_USER_QUOTA_GB", 50)
+	defaultQuotaGB := getEnvInt64("DEFAULT_USER_QUOTA_GB", 20)
 	if defaultQuotaGB < 1 {
 		defaultQuotaGB = 1
 	}

@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"hermes/backend/internal/config"
@@ -218,5 +220,30 @@ func SaveRuntimeSettings(ctx context.Context, pool *pgxpool.Pool, s RuntimeSetti
 			updated_by = EXCLUDED.updated_by,
 			updated_at = NOW()
 	`, string(raw), actorID)
+	return err
+}
+
+// LoadDefaultPasswordHash returns the Argon2id hash of the password new accounts
+// can start with, or "" when no administrator has set one.
+func LoadDefaultPasswordHash(ctx context.Context, pool *pgxpool.Pool) (string, error) {
+	var hash string
+	err := pool.QueryRow(ctx, `SELECT value_json->>'hash' FROM system_settings WHERE key = 'default_password'`).Scan(&hash)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return hash, err
+}
+
+// SaveDefaultPasswordHash stores only the hash: the password itself is never kept.
+// It has its own row so it cannot leak through the runtime settings API.
+func SaveDefaultPasswordHash(ctx context.Context, pool *pgxpool.Pool, hash string, actorID uuid.UUID) error {
+	_, err := pool.Exec(ctx, `
+		INSERT INTO system_settings (key, value_json, updated_by, updated_at)
+		VALUES ('default_password', jsonb_build_object('hash', $1::text), $2, NOW())
+		ON CONFLICT (key) DO UPDATE SET
+			value_json = EXCLUDED.value_json,
+			updated_by = EXCLUDED.updated_by,
+			updated_at = NOW()
+	`, hash, actorID)
 	return err
 }

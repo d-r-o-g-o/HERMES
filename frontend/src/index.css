@@ -140,6 +140,24 @@
     background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' stroke='white' stroke-width='2' stroke-linecap='round'%3E%3Cpath d='M3 6h6'/%3E%3C/svg%3E");
   }
 
+  .switch {
+    @apply appearance-none relative w-9 h-5 shrink-0 rounded-full border border-line-strong bg-canvas cursor-pointer transition-colors;
+  }
+  .switch::after {
+    content: '';
+    @apply absolute left-[2px] top-[2px] w-[14px] h-[14px] rounded-full bg-ink-sub transition-transform;
+  }
+  .switch:checked {
+    background-color: var(--brand-primary);
+    border-color: var(--brand-primary);
+  }
+  .switch:checked::after {
+    @apply translate-x-4 bg-white;
+  }
+  .switch:disabled {
+    @apply opacity-50 cursor-not-allowed;
+  }
+
   .data-table {
     @apply w-full table-fixed border-collapse text-sm;
   }

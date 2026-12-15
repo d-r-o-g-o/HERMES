@@ -59,6 +59,7 @@ func (s *Service) Routes() chi.Router {
 
 	r.Get("/settings", s.HandleGetSettings)
 	r.Put("/settings", s.HandleUpdateSettings)
+	r.Put("/default-password", s.HandleSetDefaultPassword)
 
 	r.Get("/audit-logs", s.HandleListAuditLogs)
 	r.Post("/maintenance/gc", s.HandleRunGC)
@@ -220,6 +221,7 @@ type createUserRequest struct {
 	Email              string `json:"email"`
 	DisplayName        string `json:"display_name"`
 	TemporaryPassword  string `json:"temporary_password"`
+	UseDefaultPassword bool   `json:"use_default_password"`
 	Role               string `json:"role"`
 	QuotaBytes         *int64 `json:"quota_bytes"`
 	MustChangePassword *bool  `json:"must_change_password"`
@@ -249,7 +251,11 @@ func (s *Service) HandleCreateUser(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteError(w, http.StatusBadRequest, "INVALID_EMAIL", "Valid email address is required")
 		return
 	}
-	if len(req.TemporaryPassword) < 8 {
+	if req.UseDefaultPassword && req.TemporaryPassword != "" {
+		httputil.WriteError(w, http.StatusBadRequest, "PASSWORD_CONFLICT", "Choose either the default password or a custom one, not both")
+		return
+	}
+	if !req.UseDefaultPassword && len(req.TemporaryPassword) < 8 {
 		httputil.WriteError(w, http.StatusBadRequest, "WEAK_PASSWORD", "Temporary password must be at least 8 characters")
 		return
 	}
@@ -270,10 +276,26 @@ func (s *Service) HandleCreateUser(w http.ResponseWriter, r *http.Request) {
 		mustChange = *req.MustChangePassword
 	}
 
-	pwHash, err := security.HashPassword(req.TemporaryPassword)
-	if err != nil {
-		httputil.WriteError(w, http.StatusBadRequest, "INVALID_PASSWORD", err.Error())
-		return
+	var pwHash string
+	var err error
+	if req.UseDefaultPassword {
+		pwHash, err = db.LoadDefaultPasswordHash(r.Context(), s.pool)
+		if err != nil {
+			httputil.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "Failed to read the default password")
+			return
+		}
+		if pwHash == "" {
+			httputil.WriteError(w, http.StatusConflict, "NO_DEFAULT_PASSWORD", "No default password is set. Set one first or enter a custom password")
+			return
+		}
+		// Several people know this password, so it must never outlive the first sign-in.
+		mustChange = true
+	} else {
+		pwHash, err = security.HashPassword(req.TemporaryPassword)
+		if err != nil {
+			httputil.WriteError(w, http.StatusBadRequest, "INVALID_PASSWORD", err.Error())
+			return
+		}
 	}
 
 	var newID uuid.UUID
@@ -299,7 +321,7 @@ func (s *Service) HandleCreateUser(w http.ResponseWriter, r *http.Request) {
 		TargetType:    "user",
 		TargetID:      newID.String(),
 		TargetName:    username,
-		Metadata:      map[string]any{"role": role, "quota_bytes": quota},
+		Metadata:      map[string]any{"role": role, "quota_bytes": quota, "default_password": req.UseDefaultPassword},
 	})
 
 	httputil.WriteJSON(w, http.StatusCreated, map[string]any{
@@ -711,10 +733,16 @@ func (s *Service) HandleSetGroupMembers(w http.ResponseWriter, r *http.Request) 
 
 func (s *Service) HandleGetSettings(w http.ResponseWriter, r *http.Request) {
 	rt, _ := db.LoadRuntimeSettings(r.Context(), s.pool, s.cfg)
+	defaultHash, err := db.LoadDefaultPasswordHash(r.Context(), s.pool)
+	if err != nil {
+		httputil.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "Failed to load settings")
+		return
+	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{
 		"baseline_allowed_cidrs": s.cfg.AllowedCIDRsRaw,
 		"chunk_size_bytes":       s.cfg.UploadChunkSizeBytes,
 		"settings":               rt,
+		"default_password_set":   defaultHash != "",
 	})
 }
 
@@ -797,6 +825,47 @@ func (s *Service) HandleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	})
 
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{"settings": req})
+}
+
+type setDefaultPasswordRequest struct {
+	Password string `json:"password"`
+}
+
+// HandleSetDefaultPassword replaces the password new accounts can start with.
+// Accounts that already exist are not affected.
+func (s *Service) HandleSetDefaultPassword(w http.ResponseWriter, r *http.Request) {
+	actor, _ := middleware.CurrentPrincipal(r.Context())
+
+	var req setDefaultPasswordRequest
+	if err := httputil.DecodeJSON(w, r, &req, 16*1024); err != nil {
+		httputil.WriteError(w, http.StatusBadRequest, "INVALID_JSON", "Invalid default password payload")
+		return
+	}
+	if len(req.Password) < 8 {
+		httputil.WriteError(w, http.StatusBadRequest, "WEAK_PASSWORD", "Default password must be at least 8 characters")
+		return
+	}
+	hash, err := security.HashPassword(req.Password)
+	if err != nil {
+		httputil.WriteError(w, http.StatusBadRequest, "INVALID_PASSWORD", err.Error())
+		return
+	}
+	if err := db.SaveDefaultPasswordHash(r.Context(), s.pool, hash, actor.UserID); err != nil {
+		httputil.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "Failed to save the default password")
+		return
+	}
+
+	s.auditor.Record(r.Context(), audit.Event{
+		ActorUserID:   &actor.UserID,
+		ActorUsername: actor.Username,
+		IPAddress:     middleware.ClientIP(r.Context()),
+		UserAgent:     r.UserAgent(),
+		Action:        "admin.default_password_set",
+		TargetType:    "settings",
+		TargetName:    "default_password",
+	})
+
+	httputil.WriteJSON(w, http.StatusOK, map[string]any{"status": "default_password_set"})
 }
 
 // --- Audit Logs Viewer -------------------------------------------------------

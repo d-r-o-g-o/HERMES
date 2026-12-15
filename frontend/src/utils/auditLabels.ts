@@ -33,6 +33,7 @@ const LABELS: Record<string, string> = {
   'team_drive.created': 'Created Team Drive',
   'team_drive.deleted': 'Deleted Team Drive',
   'report.created': 'Reported an item',
+  'admin.default_password_set': 'Changed default password',
   'admin.file_viewed': 'Reviewed file',
   'admin.file_downloaded': 'Downloaded file in review',
   'admin.file_trashed': 'Removed to Trash as admin',

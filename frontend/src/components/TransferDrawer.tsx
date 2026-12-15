@@ -1,161 +1,130 @@
-import React, { useState } from 'react';
-import {
-  ChevronDown,
-  ChevronUp,
-  Pause,
-  Play,
-  X,
-  CheckCircle2,
-  AlertTriangle,
-  UploadCloud,
-} from 'lucide-react';
+import React from 'react';
+import { CheckCircle2, MinusCircle, Pause, Play, UploadCloud, X } from 'lucide-react';
 import type { UploadJob } from '../types';
 import { formatBytes, formatSpeed } from '../utils/format';
+import { ProgressBar } from './ui';
 
 interface TransferDrawerProps {
   jobs: UploadJob[];
+  inspectorOpen: boolean;
   onPause: (localId: string) => void;
   onResume: (localId: string) => void;
   onCancel: (localId: string) => void;
   onClearFinished: () => void;
+  onHide: () => void;
+}
+
+function statusLine(job: UploadJob): { text: string; className: string } {
+  switch (job.status) {
+    case 'queued':
+      return { text: 'Waiting', className: 'text-ink-mute' };
+    case 'paused':
+      return { text: 'Paused', className: 'text-warn' };
+    case 'completed':
+      return {
+        text: job.sha256Hex ? `SHA-256 ${job.sha256Hex.slice(0, 12)}…` : 'Stored',
+        className: 'text-ok font-mono',
+      };
+    case 'skipped':
+      return { text: 'Skipped, name already exists', className: 'text-ink-mute' };
+    case 'error':
+      return { text: job.errorMessage || 'Failed', className: 'text-danger' };
+    case 'uploading':
+      return job.uploadedBytes >= job.totalBytes
+        ? { text: 'Hashing SHA-256…', className: 'text-brand-hover' }
+        : { text: formatSpeed(job.speedBps), className: 'text-brand-hover' };
+  }
 }
 
 export const TransferDrawer: React.FC<TransferDrawerProps> = ({
   jobs,
+  inspectorOpen,
   onPause,
   onResume,
   onCancel,
   onClearFinished,
+  onHide,
 }) => {
-  const [collapsed, setCollapsed] = useState(false);
-
-  if (jobs.length === 0) return null;
-
-  const activeCount = jobs.filter((j) => j.status === 'uploading' || j.status === 'queued').length;
-  const completedCount = jobs.filter((j) => j.status === 'completed').length;
+  const active = jobs.filter((j) => j.status === 'uploading' || j.status === 'queued').length;
+  const finished = jobs.filter((j) => j.status === 'completed' || j.status === 'skipped').length;
 
   return (
-    <div className="fixed bottom-4 right-4 z-40 w-96 max-w-[calc(100vw-2rem)] bg-slate-900 border border-slate-700/90 rounded-2xl shadow-2xl overflow-hidden">
-      <div
-        onClick={() => setCollapsed((c) => !c)}
-        className="px-4 py-3 bg-slate-800/90 flex items-center justify-between cursor-pointer select-none"
-      >
-        <div className="flex items-center gap-2.5 text-sm font-medium text-white">
-          <UploadCloud className="w-4 h-4 text-indigo-400" />
-          <span>
-            {activeCount > 0
-              ? `Uploading ${activeCount} item${activeCount > 1 ? 's' : ''}...`
-              : `${completedCount}/${jobs.length} transfers finished`}
-          </span>
-        </div>
-        <div className="flex items-center gap-2">
-          {completedCount > 0 && (
-            <button
-              onClick={(e) => {
-                e.stopPropagation();
-                onClearFinished();
-              }}
-              className="text-xs text-slate-400 hover:text-white px-2 py-0.5 rounded bg-slate-700/60"
-            >
-              Clear
-            </button>
-          )}
-          {collapsed ? (
-            <ChevronUp className="w-4 h-4 text-slate-400" />
-          ) : (
-            <ChevronDown className="w-4 h-4 text-slate-400" />
-          )}
-        </div>
+    <section
+      aria-label="Transfer queue"
+      className={`fixed bottom-4 right-4 ${
+        inspectorOpen ? 'xl:right-[336px]' : ''
+      } z-40 w-[380px] max-w-[calc(100vw-2rem)] max-h-[360px] flex flex-col bg-modal border border-line rounded-xl shadow-overlay overflow-hidden`}
+    >
+      <div className="h-11 shrink-0 pl-4 pr-2 border-b border-line flex items-center gap-2.5">
+        <UploadCloud className="w-4 h-4 text-brand-hover" />
+        <h2 className="flex-1 text-sm font-semibold text-ink">
+          {active > 0 ? `Uploading ${active} file${active > 1 ? 's' : ''}` : 'Transfers'}
+        </h2>
+        {finished > 0 && (
+          <button type="button" onClick={onClearFinished} className="px-2 text-xs text-ink-sub hover:text-ink">
+            Clear finished
+          </button>
+        )}
+        <button type="button" onClick={onHide} className="icon-btn" aria-label="Hide transfer queue">
+          <X className="w-4 h-4" />
+        </button>
       </div>
 
-      {!collapsed && (
-        <div className="max-h-72 overflow-y-auto divide-y divide-slate-800/80">
+      {jobs.length === 0 ? (
+        <p className="px-4 py-8 text-center text-sm text-ink-mute">No transfers in this session.</p>
+      ) : (
+        <ul className="overflow-y-auto divide-y divide-line">
           {jobs.map((job) => {
-            const pct =
-              job.totalBytes > 0
-                ? Math.min(100, Math.round((job.uploadedBytes / job.totalBytes) * 100))
-                : job.status === 'completed'
-                ? 100
-                : 0;
-
+            const done = job.status === 'completed';
+            const pct = job.totalBytes > 0 ? (job.uploadedBytes / job.totalBytes) * 100 : done ? 100 : 0;
+            const line = statusLine(job);
+            const path = job.relativePath ? `${job.relativePath}/${job.file.name}` : job.file.name;
             return (
-              <div key={job.localId} className="p-3.5 space-y-2 text-xs">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0 flex-1">
-                    <div className="text-slate-100 font-medium truncate" title={job.file.name}>
-                      {job.relativePath ? `${job.relativePath}/${job.file.name}` : job.file.name}
-                    </div>
-                    <div className="text-slate-400 text-[12px] flex items-center gap-2 mt-0.5">
-                      <span>
-                        {formatBytes(job.uploadedBytes)} / {formatBytes(job.totalBytes)} ({pct}%)
-                      </span>
-                      {job.status === 'uploading' && job.speedBps > 0 && (
-                        <span className="text-indigo-400 font-mono">{formatSpeed(job.speedBps)}</span>
-                      )}
-                      {job.status === 'paused' && <span className="text-amber-400">Paused</span>}
-                      {job.status === 'error' && (
-                        <span className="text-rose-400 truncate" title={job.errorMessage}>
-                          {job.errorMessage || 'Failed'}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="flex items-center gap-1 shrink-0">
-                    {job.status === 'uploading' && (
-                      <button
-                        onClick={() => onPause(job.localId)}
-                        title="Pause resumable upload"
-                        className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-300"
-                      >
-                        <Pause className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                    {(job.status === 'paused' || job.status === 'error') && (
-                      <button
-                        onClick={() => onResume(job.localId)}
-                        title="Resume from staged server offset"
-                        className="p-1.5 rounded-lg hover:bg-slate-800 text-emerald-400"
-                      >
-                        <Play className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                    {job.status === 'completed' ? (
-                      <CheckCircle2 className="w-4 h-4 text-emerald-400 m-1" />
-                    ) : job.status === 'error' ? (
-                      <AlertTriangle className="w-4 h-4 text-rose-400 m-1" />
-                    ) : null}
-                    {job.status !== 'completed' && job.status !== 'cancelled' && (
-                      <button
-                        onClick={() => onCancel(job.localId)}
-                        title="Cancel upload"
-                        className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-rose-400"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                  </div>
+              <li key={job.localId} className="px-4 py-3">
+                <div className="flex items-center gap-2">
+                  <span className="min-w-0 flex-1 text-sm font-medium text-ink truncate" title={path}>
+                    {path}
+                  </span>
+                  {job.status === 'uploading' && job.uploadedBytes < job.totalBytes && (
+                    <button type="button" onClick={() => onPause(job.localId)} className="icon-btn !w-7 !h-7" aria-label={`Pause ${job.file.name}`}>
+                      <Pause className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                  {(job.status === 'paused' || job.status === 'error') && (
+                    <button type="button" onClick={() => onResume(job.localId)} className="icon-btn !w-7 !h-7" aria-label={`Resume ${job.file.name}`}>
+                      <Play className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                  {done ? (
+                    <CheckCircle2 className="w-4 h-4 m-1.5 text-ok shrink-0" />
+                  ) : job.status === 'skipped' ? (
+                    <MinusCircle className="w-4 h-4 m-1.5 text-ink-mute shrink-0" />
+                  ) : (
+                    <button type="button" onClick={() => onCancel(job.localId)} className="icon-btn-danger !w-7 !h-7" aria-label={`Cancel ${job.file.name}`}>
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                 </div>
-
-                <div className="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
-                  <div
-                    className={`h-full transition-all duration-150 ${
-                      job.status === 'completed'
-                        ? 'bg-emerald-500'
-                        : job.status === 'error'
-                        ? 'bg-rose-500'
-                        : job.status === 'paused'
-                        ? 'bg-amber-500'
-                        : 'bg-indigo-500'
-                    }`}
-                    style={{ width: `${pct}%` }}
+                <div className="my-1.5">
+                  <ProgressBar
+                    value={pct}
+                    label={`${job.file.name} upload progress`}
+                    tone={done ? 'ok' : job.status === 'error' ? 'danger' : job.status === 'paused' ? 'warn' : 'brand'}
                   />
                 </div>
-              </div>
+                <div className="flex justify-between gap-3 text-2xs">
+                  <span className="text-ink-mute whitespace-nowrap">
+                    {formatBytes(job.uploadedBytes)} of {formatBytes(job.totalBytes)} ({Math.round(pct)}%)
+                  </span>
+                  <span className={`truncate ${line.className}`} title={line.text}>
+                    {line.text}
+                  </span>
+                </div>
+              </li>
             );
           })}
-        </div>
+        </ul>
       )}
-    </div>
+    </section>
   );
 };

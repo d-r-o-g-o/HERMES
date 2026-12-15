@@ -1,0 +1,25 @@
+import type { ConflictPolicy } from '../types';
+
+/** Transfer preferences kept in this browser only; the server has no per-user equivalent. */
+export interface Prefs {
+  conflictPolicy?: ConflictPolicy;
+  linkExpiryHours?: number;
+}
+
+const KEY = 'hermes.prefs';
+
+export function loadPrefs(): Prefs {
+  try {
+    return JSON.parse(window.localStorage.getItem(KEY) || '{}') || {};
+  } catch {
+    return {};
+  }
+}
+
+export function savePrefs(prefs: Prefs) {
+  try {
+    window.localStorage.setItem(KEY, JSON.stringify(prefs));
+  } catch {
+    // Storage can be unavailable (private mode); preferences then last for the visit only.
+  }
+}

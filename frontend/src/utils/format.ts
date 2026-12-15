@@ -24,6 +24,40 @@ export function formatDateTime(iso?: string | null): string {
   });
 }
 
+export function formatDate(iso?: string | null): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+}
+
+/** Local calendar day (YYYY-MM-DD) to the UTC instant it starts; `offset` 1 gives the following midnight. */
+export function dayStart(day: string, offset = 0): string {
+  const [y, m, d] = day.split('-').map(Number);
+  return new Date(y, m - 1, d + offset).toISOString();
+}
+
+/** "6d 14h", "3h 20m", "12m"; empty once the moment has passed. */
+export function formatCountdown(iso: string): string {
+  const minutes = Math.floor((new Date(iso).getTime() - Date.now()) / 60000);
+  if (minutes < 0) return '';
+  const d = Math.floor(minutes / 1440);
+  const h = Math.floor((minutes % 1440) / 60);
+  if (d > 0) return `${d}d ${h}h`;
+  return h > 0 ? `${h}h ${minutes % 60}m` : `${minutes}m`;
+}
+
+export function formatRelative(iso?: string | null): string {
+  if (!iso) return 'Never';
+  const seconds = (Date.now() - new Date(iso).getTime()) / 1000;
+  if (seconds < 60) return 'Just now';
+  const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });
+  if (seconds < 3600) return rtf.format(-Math.floor(seconds / 60), 'minute');
+  if (seconds < 86400) return rtf.format(-Math.floor(seconds / 3600), 'hour');
+  if (seconds < 30 * 86400) return rtf.format(-Math.floor(seconds / 86400), 'day');
+  return formatDate(iso);
+}
+
 export async function copyToClipboard(text: string): Promise<boolean> {
   try {
     if (navigator.clipboard && window.isSecureContext) {

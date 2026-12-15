@@ -85,6 +85,7 @@ type NodeInfo struct {
 	CreatedAt   time.Time  `json:"created_at"`
 	UpdatedAt   time.Time  `json:"updated_at"`
 
+	RemovedByAdmin      bool  `json:"removed_by_admin"`
 	EffectivePermission Level `json:"effective_permission"`
 }
 
@@ -143,9 +144,8 @@ func (r *Resolver) ResolveTeamDrivePermission(ctx context.Context, userID uuid.U
 	return FromRank(bestRank), nil
 }
 
-// ResolveNode fetches a node, computes inherited & direct permissions across its ancestor chain,
-// and returns privacy-preserving breadcrumbs (only showing ancestors the user actually has access to).
-func (r *Resolver) ResolveNode(ctx context.Context, userID uuid.UUID, isAdmin bool, nodeID uuid.UUID) (*NodeInfo, []Breadcrumb, error) {
+// loadNode reads a node without checking who is asking.
+func (r *Resolver) loadNode(ctx context.Context, nodeID uuid.UUID) (*NodeInfo, error) {
 	var n NodeInfo
 	var storageKey *string
 	err := r.pool.QueryRow(ctx, `
@@ -154,7 +154,7 @@ func (r *Resolver) ResolveNode(ctx context.Context, userID uuid.UUID, isAdmin bo
 			n.space_type, n.node_type, n.name, n.blob_id, b.storage_key,
 			n.size_bytes, n.mime_type, n.sha256_hex, n.version_num,
 			n.is_trashed, n.is_trash_root, n.trashed_at, n.created_by,
-			n.created_at, n.updated_at
+			n.created_at, n.updated_at, n.removed_by_admin
 		FROM nodes n
 		LEFT JOIN blobs b ON b.id = n.blob_id
 		WHERE n.id = $1
@@ -163,16 +163,61 @@ func (r *Resolver) ResolveNode(ctx context.Context, userID uuid.UUID, isAdmin bo
 		&n.SpaceType, &n.NodeType, &n.Name, &n.BlobID, &storageKey,
 		&n.SizeBytes, &n.MimeType, &n.SHA256Hex, &n.VersionNum,
 		&n.IsTrashed, &n.IsTrashRoot, &n.TrashedAt, &n.CreatedBy,
-		&n.CreatedAt, &n.UpdatedAt,
+		&n.CreatedAt, &n.UpdatedAt, &n.RemovedByAdmin,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, nil, ErrNotFound
+			return nil, ErrNotFound
 		}
-		return nil, nil, err
+		return nil, err
 	}
 	if storageKey != nil {
 		n.StorageKey = *storageKey
+	}
+	return &n, nil
+}
+
+// NodeForReview loads any node with its full path and NO permission check. Only routes behind
+// RequireAdmin may call it; ResolveNode deliberately keeps personal files closed to administrators
+// so that browsing, search and sharing never expose them by accident.
+func (r *Resolver) NodeForReview(ctx context.Context, nodeID uuid.UUID) (*NodeInfo, []Breadcrumb, error) {
+	n, err := r.loadNode(ctx, nodeID)
+	if err != nil {
+		return nil, nil, err
+	}
+	rows, err := r.pool.Query(ctx, `
+		WITH RECURSIVE chain AS (
+			SELECT id, parent_id, name, 0 AS depth FROM nodes WHERE id = $1
+			UNION ALL
+			SELECT p.id, p.parent_id, p.name, c.depth + 1
+			FROM nodes p
+			JOIN chain c ON c.parent_id = p.id
+			WHERE c.depth < 64
+		)
+		SELECT id, name FROM chain ORDER BY depth DESC
+	`, nodeID)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	crumbs := make([]Breadcrumb, 0, 8)
+	for rows.Next() {
+		var c Breadcrumb
+		if err := rows.Scan(&c.ID, &c.Name); err != nil {
+			return nil, nil, err
+		}
+		crumbs = append(crumbs, c)
+	}
+	n.EffectivePermission = LevelManager
+	return n, crumbs, rows.Err()
+}
+
+// ResolveNode fetches a node, computes inherited & direct permissions across its ancestor chain,
+// and returns privacy-preserving breadcrumbs (only showing ancestors the user actually has access to).
+func (r *Resolver) ResolveNode(ctx context.Context, userID uuid.UUID, isAdmin bool, nodeID uuid.UUID) (*NodeInfo, []Breadcrumb, error) {
+	n, err := r.loadNode(ctx, nodeID)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	// Query ancestor chain from root -> target node along with direct/group shares on each ancestor
@@ -272,7 +317,7 @@ func (r *Resolver) ResolveNode(ctx context.Context, userID uuid.UUID, isAdmin bo
 		}
 	}
 
-	return &n, crumbs, nil
+	return n, crumbs, nil
 }
 
 // IsDescendant checks whether candidateParentID is equal to nodeID or inside nodeID's subtree

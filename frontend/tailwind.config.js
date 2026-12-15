@@ -2,38 +2,42 @@
 export default {
   content: ['./index.html', './src/**/*.{js,ts,jsx,tsx}'],
   theme: {
+    screens: {
+      sm: '640px',
+      md: '768px',
+      auth: '960px',
+      lg: '1024px',
+      xl: '1280px',
+    },
     extend: {
       fontFamily: {
-        sans: ['"Geist Variable"', 'ui-sans-serif', 'system-ui', 'sans-serif'],
-        display: ['"Geist Variable"', 'ui-sans-serif', 'system-ui', 'sans-serif'],
-        mono: ['"Geist Mono Variable"', 'ui-monospace', 'SFMono-Regular', 'monospace'],
+        sans: ['"Inter Variable"', 'Inter', '-apple-system', 'BlinkMacSystemFont', 'sans-serif'],
+        mono: ['"JetBrains Mono Variable"', '"JetBrains Mono"', '"Fira Code"', 'monospace'],
       },
       fontSize: {
-        xs: ['0.84375rem', { lineHeight: '1.25rem' }], // 13.5px
-        sm: ['0.9375rem', { lineHeight: '1.4rem' }], // 15px
-        base: ['1rem', { lineHeight: '1.55rem' }], // 16px
+        '2xs': ['0.6875rem', { lineHeight: '1rem' }], // 11 / 16
+        xs: ['0.75rem', { lineHeight: '1.125rem' }], // 12 / 18
+        sm: ['0.8125rem', { lineHeight: '1.25rem' }], // 13 / 20
+        base: ['0.875rem', { lineHeight: '1.25rem' }], // 14 / 20
+        lg: ['1rem', { lineHeight: '1.25rem' }], // 16 / 20
+        xl: ['1.25rem', { lineHeight: '1.75rem' }], // 20 / 28
+        '2xl': ['1.5rem', { lineHeight: '2rem' }], // 24 / 32
       },
+      // Keep in step with the CSS variables in src/index.css.
       colors: {
-        // Refined neutral graphite palette (replaces the default navy slate)
-        slate: {
-          50: '#f7f7f8',
-          100: '#ededf0',
-          200: '#d6d6dc',
-          300: '#b6b6bf',
-          400: '#90909b',
-          500: '#6c6c77',
-          600: '#4e4e58',
-          700: '#34343d',
-          800: '#25252c',
-          900: '#141418',
-          950: '#0c0c0f',
-        },
+        canvas: '#0F1419',
+        surface: '#161B22',
+        elevated: '#1C222B',
+        modal: '#181E26',
+        line: { DEFAULT: '#262E38', strong: '#3B4654' },
+        brand: { DEFAULT: '#2D8B8B', hover: '#36A3A3', tint: 'rgba(45, 139, 139, 0.14)' },
+        ink: { DEFAULT: '#F0F4F8', sub: '#94A3B8', mute: '#64748B' },
+        ok: '#2EA043',
+        warn: '#D29922',
+        danger: '#F85149',
       },
-      boxShadow: {
-        card: '0 1px 0 0 rgba(255,255,255,0.04) inset, 0 1px 2px rgba(0,0,0,0.4)',
-        pop: '0 12px 40px -8px rgba(0,0,0,0.7), 0 0 0 1px rgba(255,255,255,0.06)',
-        glow: '0 0 0 1px rgba(129,140,248,0.35), 0 8px 24px -6px rgba(99,102,241,0.55)',
-      },
+      borderRadius: { md: '6px', lg: '8px', xl: '12px' },
+      boxShadow: { overlay: '0 12px 32px rgba(0, 0, 0, 0.45)' },
     },
   },
   plugins: [],

@@ -1,5 +1,7 @@
 export type AccessLevel = 'none' | 'viewer' | 'uploader' | 'editor' | 'manager' | 'owner';
 
+export type ConflictPolicy = 'auto_rename' | 'overwrite' | 'reject';
+
 export interface UserGroupMembership {
   id: string;
   name: string;
@@ -25,7 +27,7 @@ export interface User {
 export interface ServerCapabilities {
   chunk_size_bytes: number;
   max_upload_size_bytes: number;
-  default_conflict_policy: 'auto_rename' | 'overwrite' | 'reject';
+  default_conflict_policy: ConflictPolicy;
   trash_retention_days: number;
 }
 
@@ -61,6 +63,8 @@ export interface NodeItem {
   shared_by_name?: string;
   shared_at?: string;
   is_trashed: boolean;
+  /** Only an administrator can restore or delete it. */
+  removed_by_admin?: boolean;
   trashed_at?: string;
   created_at: string;
   updated_at: string;
@@ -99,7 +103,7 @@ export interface TeamDrive {
 
 export interface ShareEntry {
   id: string;
-  target_type: 'user' | 'group';
+  target_type: 'user' | 'group' | 'everyone';
   target_user_id?: string;
   target_group_id?: string;
   target_name: string;
@@ -141,6 +145,16 @@ export interface PersonalAccessToken {
   created_at: string;
 }
 
+export interface SessionEntry {
+  id: string;
+  ip_address: string;
+  user_agent: string;
+  last_seen_at: string;
+  created_at: string;
+  expires_at: string;
+  is_current: boolean;
+}
+
 export interface AdminOverview {
   users: { total: number; active: number };
   counts: {
@@ -179,6 +193,89 @@ export interface AdminUser {
   created_at: string;
 }
 
+export interface ActivityTotals {
+  uploads: number;
+  upload_bytes: number;
+  folders: number;
+  downloads: number;
+  deletions: number;
+  shares: number;
+  sign_ins: number;
+  failed_sign_ins: number;
+}
+
+export interface ActivityDay {
+  /** Local calendar day, YYYY-MM-DD. */
+  day: string;
+  uploads: number;
+  upload_bytes: number;
+  folders: number;
+  downloads: number;
+  deletions: number;
+}
+
+export interface UserAnalytics {
+  days: number;
+  account: {
+    created_at: string;
+    last_login_at: string | null;
+    last_login_ip: string | null;
+    first_activity_at: string | null;
+    last_activity_at: string | null;
+    active_sessions: number;
+    active_tokens: number;
+    groups: string[];
+  };
+  content: {
+    files: number;
+    folders: number;
+    file_bytes: number;
+    trashed_files: number;
+    team_drive_files: number;
+    shared_items: number;
+    active_links: number;
+    reports_against: number;
+    reports_filed: number;
+  };
+  file_types: Array<{ ext: string; mime_type: string; files: number; bytes: number }>;
+  all_time: ActivityTotals;
+  period: ActivityTotals;
+  timeline: ActivityDay[];
+}
+
+/** An item as administrators see it while reviewing. */
+export interface ReviewItem extends NodeItem {
+  owner_username: string;
+  created_by_username: string;
+  /** Folders above it, e.g. "Projects / Drafts"; empty at the top level. */
+  path: string;
+  open_reports: number;
+}
+
+export type ReportReason = 'sensitive' | 'malicious' | 'inappropriate' | 'other';
+
+export interface ReportEntry {
+  id: string;
+  node_id: string | null;
+  node_name: string;
+  node_type: 'folder' | 'file';
+  mime_type: string;
+  size_bytes: number;
+  sha256_hex: string;
+  owner_user_id: string | null;
+  owner_name: string;
+  team_drive_name: string;
+  reporter_username: string;
+  reason: ReportReason;
+  details: string;
+  status: 'open' | 'dismissed' | 'resolved' | 'removed';
+  resolved_by_name: string;
+  resolution_note: string;
+  resolved_at: string | null;
+  created_at: string;
+  item_state: 'active' | 'trashed' | 'deleted';
+}
+
 export interface AdminGroup {
   id: string;
   name: string;
@@ -197,7 +294,7 @@ export interface RuntimeSettings {
   max_upload_size_bytes: number;
   default_user_quota_bytes: number;
   trash_retention_days: number;
-  default_conflict_policy: 'auto_rename' | 'overwrite' | 'reject';
+  default_conflict_policy: ConflictPolicy;
 }
 
 export interface AuditLogItem {
@@ -221,11 +318,11 @@ export interface UploadJob {
   relativePath: string;
   parentId: string | null;
   teamDriveId: string | null;
-  conflictPolicy: 'auto_rename' | 'overwrite' | 'reject';
+  conflictPolicy: ConflictPolicy;
   totalBytes: number;
   uploadedBytes: number;
   speedBps: number;
-  status: 'queued' | 'uploading' | 'paused' | 'completed' | 'error' | 'cancelled';
+  status: 'queued' | 'uploading' | 'paused' | 'completed' | 'skipped' | 'error';
   errorMessage?: string;
   sha256Hex?: string;
 }

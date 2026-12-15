@@ -3,118 +3,183 @@
 @tailwind utilities;
 
 @layer base {
+  :root {
+    --bg-canvas: #0f1419;
+    --bg-surface-primary: #161b22;
+    --bg-surface-elevated: #1c222b;
+    --bg-surface-modal: #181e26;
+    --border-subtle: #262e38;
+    --border-strong: #3b4654;
+    --border-focus: #2d8b8b;
+    --brand-primary: #2d8b8b;
+    --brand-primary-hover: #36a3a3;
+    --brand-tint-bg: rgba(45, 139, 139, 0.14);
+    --text-primary: #f0f4f8;
+    --text-secondary: #94a3b8;
+    --text-muted: #64748b;
+    --status-success: #2ea043;
+    --status-warning: #d29922;
+    --status-danger: #f85149;
+  }
+
   html {
-    font-family: 'Geist Variable', ui-sans-serif, system-ui, sans-serif;
-    font-feature-settings: 'ss01' 1, 'cv11' 1;
+    color-scheme: dark;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
-    text-rendering: optimizeLegibility;
-    color-scheme: dark;
   }
 
   body {
-    font-size: 15px;
-    line-height: 1.55;
-    letter-spacing: -0.006em;
-    color: #e7e7ea;
-    /* Layered background: deep graphite base + soft directional light so the
-       UI reads with depth instead of a single flat navy-black. */
-    background-color: #09090c;
-    background-image:
-      radial-gradient(1200px 620px at 12% -8%, rgba(99, 102, 241, 0.10), transparent 60%),
-      radial-gradient(1000px 560px at 100% 0%, rgba(56, 189, 248, 0.06), transparent 55%),
-      radial-gradient(900px 700px at 50% 120%, rgba(129, 140, 248, 0.05), transparent 60%);
-    background-attachment: fixed;
-    min-height: 100vh;
-  }
-
-  h1,
-  h2,
-  h3,
-  h4 {
-    letter-spacing: -0.022em;
-    color: #f5f5f7;
-  }
-
-  code,
-  pre,
-  kbd,
-  .font-mono {
-    font-family: 'Geist Mono Variable', ui-monospace, monospace;
-    letter-spacing: -0.01em;
-  }
-
-  td,
-  th,
-  .tabular-nums {
+    @apply bg-canvas text-ink font-sans text-sm;
     font-variant-numeric: tabular-nums;
+    min-height: 100vh;
+    overflow-x: hidden;
+  }
+
+  /* Every table in the product is centre-aligned, headers and cells alike. */
+  th,
+  td {
+    text-align: center;
+    vertical-align: middle;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--brand-primary-hover);
+    outline-offset: 2px;
   }
 
   ::selection {
-    background: rgba(99, 102, 241, 0.35);
+    background: rgba(45, 139, 139, 0.4);
   }
 
-  ::-webkit-scrollbar {
-    width: 11px;
-    height: 11px;
+  ::placeholder {
+    color: var(--text-muted);
+    opacity: 1;
   }
-  ::-webkit-scrollbar-track {
-    background: transparent;
-  }
-  ::-webkit-scrollbar-thumb {
-    background: #2b2b33;
-    border-radius: 9999px;
-    border: 3px solid transparent;
-    background-clip: padding-box;
-  }
-  ::-webkit-scrollbar-thumb:hover {
-    background: #3b3b45;
-    background-clip: padding-box;
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-strong) transparent;
   }
 }
 
 @layer components {
   .btn {
-    @apply inline-flex items-center justify-center gap-2 h-9 px-3.5 rounded-lg text-[13px] font-medium transition-all duration-150 select-none disabled:opacity-40 disabled:pointer-events-none;
+    @apply inline-flex items-center justify-center gap-2 h-9 px-3.5 rounded-md border border-transparent text-sm font-medium whitespace-nowrap select-none transition-colors duration-150 disabled:opacity-45 disabled:cursor-not-allowed;
   }
   .btn-primary {
-    @apply btn bg-indigo-500 text-white hover:bg-indigo-400 shadow-glow;
+    @apply btn bg-brand text-white enabled:hover:bg-brand-hover;
+  }
+  a.btn-primary {
+    @apply hover:bg-brand-hover;
   }
   .btn-secondary {
-    @apply btn bg-white/[0.06] text-slate-100 border border-white/[0.08] hover:bg-white/[0.1] hover:border-white/[0.14];
+    @apply btn bg-elevated border-line text-ink hover:border-line-strong;
   }
-  .btn-ghost {
-    @apply btn text-slate-300 hover:text-white hover:bg-white/[0.06];
+  .btn-danger {
+    @apply btn text-danger;
+    background: rgba(248, 81, 73, 0.14);
+    border-color: rgba(248, 81, 73, 0.4);
+  }
+  .btn-danger:not(:disabled):hover {
+    background: rgba(248, 81, 73, 0.24);
+  }
+  .btn-sm {
+    @apply h-[30px] px-2.5 text-xs gap-1.5;
   }
   .icon-btn {
-    @apply inline-flex items-center justify-center w-8 h-8 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.07] transition-colors;
+    @apply inline-flex items-center justify-center w-[30px] h-[30px] shrink-0 rounded-md text-ink-sub hover:text-ink hover:bg-white/[0.06] transition-colors duration-150 disabled:opacity-45 disabled:pointer-events-none;
   }
-  .panel {
-    @apply rounded-xl border border-white/[0.07] shadow-card;
-    background: linear-gradient(180deg, rgba(255, 255, 255, 0.025), rgba(255, 255, 255, 0) 40%), #141418;
+  .icon-btn-danger {
+    @apply icon-btn hover:text-danger;
   }
-  .kbd {
-    @apply inline-flex items-center h-5 px-1.5 rounded border border-white/10 bg-white/[0.04] font-mono text-[10.5px] text-slate-400;
+  .icon-btn-danger:hover {
+    background: rgba(248, 81, 73, 0.12);
   }
 
-  /* Elevated surface with a top light-edge — used for the sidebar, header,
-     cards and tables to create a clear hierarchy above the page background. */
-  .surface {
-    background:
-      linear-gradient(180deg, rgba(255, 255, 255, 0.04), rgba(255, 255, 255, 0) 120px),
-      rgba(20, 20, 24, 0.82);
-    backdrop-filter: blur(12px) saturate(140%);
-    -webkit-backdrop-filter: blur(12px) saturate(140%);
+  .input {
+    @apply block w-full h-[38px] px-3 rounded-md bg-canvas border border-line text-sm text-ink transition-colors duration-150 hover:border-line-strong disabled:opacity-60;
   }
-  .surface-raised {
-    background:
-      linear-gradient(180deg, rgba(255, 255, 255, 0.05), rgba(255, 255, 255, 0) 40%),
-      #16161b;
-    box-shadow:
-      0 1px 0 0 rgba(255, 255, 255, 0.05) inset,
-      0 12px 32px -14px rgba(0, 0, 0, 0.8);
+  textarea.input {
+    @apply h-auto py-2 leading-5;
   }
-  .nav-item {
-    @apply relative w-full px-3 py-2 rounded-lg flex items-center gap-2.5 text-[13.5px] font-medium transition-colors;
+  .input:focus,
+  .input-focus {
+    outline: none;
+    border-color: var(--border-focus);
+    box-shadow: 0 0 0 3px rgba(45, 139, 139, 0.2);
+  }
+  .input[aria-invalid='true'] {
+    border-color: var(--status-danger);
+  }
+  .field-label {
+    @apply block mb-1.5 text-xs font-medium text-ink-sub;
+  }
+
+  .card {
+    @apply bg-surface border border-line rounded-lg;
+  }
+
+  .pill {
+    @apply inline-flex items-center justify-center gap-1.5 h-[22px] px-2 rounded-full border text-2xs font-semibold whitespace-nowrap;
+  }
+
+  .checkbox {
+    @apply appearance-none w-4 h-4 shrink-0 rounded-[4px] border border-line-strong bg-canvas cursor-pointer align-middle transition-colors;
+  }
+  .checkbox:checked,
+  .checkbox:indeterminate {
+    background-color: var(--brand-primary);
+    border-color: var(--brand-primary);
+    background-position: center;
+    background-repeat: no-repeat;
+  }
+  .checkbox:checked {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' fill='none' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 6.5l2.3 2.3 4.7-5.2'/%3E%3C/svg%3E");
+  }
+  .checkbox:indeterminate {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' stroke='white' stroke-width='2' stroke-linecap='round'%3E%3Cpath d='M3 6h6'/%3E%3C/svg%3E");
+  }
+
+  .data-table {
+    @apply w-full table-fixed border-collapse text-sm;
+  }
+  .data-table th {
+    @apply h-10 px-4 bg-elevated text-2xs font-semibold uppercase tracking-[0.06em] text-ink-sub whitespace-nowrap;
+  }
+  .data-table td {
+    @apply h-[52px] px-4 py-2 border-t border-line text-ink-sub;
+  }
+  .data-table tbody tr.data-row:hover {
+    background: rgba(255, 255, 255, 0.02);
+  }
+  .data-table tbody tr.data-row[data-selected='true'] {
+    background: var(--brand-tint-bg);
+  }
+  .cell {
+    @apply min-w-0 max-w-full flex items-center justify-center gap-2;
+  }
+
+  /* Long names never stretch a table; the full one is in the tooltip and the details panel. */
+  .name-cap {
+    @apply truncate max-w-[220px];
+  }
+
+  .name-block {
+    @apply flex items-center gap-2 max-w-full;
+    width: var(--name-w, auto);
+  }
+
+  .skeleton {
+    @apply rounded bg-elevated animate-pulse;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
   }
 }

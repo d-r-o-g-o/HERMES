@@ -2,6 +2,7 @@ package vfs
 
 import (
 	"archive/zip"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -74,6 +75,7 @@ type NodeListItem struct {
 	ShareCount          int          `json:"share_count"`
 	LinkCount           int          `json:"link_count"`
 	IsTrashed           bool         `json:"is_trashed"`
+	RemovedByAdmin      bool         `json:"removed_by_admin,omitempty"`
 	TrashedAt           *time.Time   `json:"trashed_at,omitempty"`
 	CreatedAt           time.Time    `json:"created_at"`
 	UpdatedAt           time.Time    `json:"updated_at"`
@@ -531,9 +533,9 @@ func (s *Service) HandleGetNodeDetails(w http.ResponseWriter, r *http.Request) {
 }
 
 type updateNodeRequest struct {
-	Name        *string    `json:"name"`
-	ParentID    *uuid.UUID `json:"parent_id"`
-	MoveToRoot  bool       `json:"move_to_root"`
+	Name       *string    `json:"name"`
+	ParentID   *uuid.UUID `json:"parent_id"`
+	MoveToRoot bool       `json:"move_to_root"`
 }
 
 func (s *Service) HandleUpdateNode(w http.ResponseWriter, r *http.Request) {
@@ -747,6 +749,18 @@ func (s *Service) HandleCopyFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.auditor.Record(r.Context(), audit.Event{
+		ActorUserID:   &p.UserID,
+		ActorUsername: p.Username,
+		IPAddress:     middleware.ClientIP(r.Context()),
+		UserAgent:     r.UserAgent(),
+		Action:        "file.copied",
+		TargetType:    "file",
+		TargetID:      copiedID.String(),
+		TargetName:    desiredName,
+		Metadata:      map[string]any{"source_id": srcNode.ID.String(), "size_bytes": srcNode.SizeBytes},
+	})
+
 	copiedNode, _, _ := s.resolver.ResolveNode(r.Context(), p.UserID, isAdmin, copiedID)
 	httputil.WriteJSON(w, http.StatusCreated, map[string]any{"file": copiedNode})
 }
@@ -843,6 +857,16 @@ func (s *Service) HandleDownloadFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.serveDownload(w, r, node, p, "file.downloaded", nil)
+}
+
+// serveDownload sends the current or requested version of a file the caller is already allowed to
+// read, and records it. `extra` is merged into the audit metadata.
+func (s *Service) serveDownload(
+	w http.ResponseWriter, r *http.Request,
+	node *access.NodeInfo, p *middleware.Principal,
+	action string, extra map[string]any,
+) {
 	storageKey := node.StorageKey
 	shaHex := node.SHA256Hex
 	dlName := node.Name
@@ -859,7 +883,7 @@ func (s *Service) HandleDownloadFile(w http.ResponseWriter, r *http.Request) {
 				FROM node_versions nv
 				JOIN blobs b ON b.id = nv.blob_id
 				WHERE nv.node_id = $1 AND nv.version_num = $2
-			`, nodeID, vNum).Scan(&storageKey, &shaHex)
+			`, node.ID, vNum).Scan(&storageKey, &shaHex)
 			if err != nil {
 				httputil.WriteError(w, http.StatusNotFound, "VERSION_NOT_FOUND", "Historical file version not found")
 				return
@@ -869,16 +893,20 @@ func (s *Service) HandleDownloadFile(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	meta := map[string]any{"sha256": shaHex}
+	for k, v := range extra {
+		meta[k] = v
+	}
 	s.auditor.Record(r.Context(), audit.Event{
 		ActorUserID:   &p.UserID,
 		ActorUsername: p.Username,
 		IPAddress:     middleware.ClientIP(r.Context()),
 		UserAgent:     r.UserAgent(),
-		Action:        "file.downloaded",
+		Action:        action,
 		TargetType:    "file",
 		TargetID:      node.ID.String(),
 		TargetName:    dlName,
-		Metadata:      map[string]any{"sha256": shaHex},
+		Metadata:      meta,
 	})
 
 	s.ServeStorageBlob(w, r, storageKey, dlName, shaHex)
@@ -898,6 +926,11 @@ func (s *Service) HandlePreviewFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.servePreview(w, node)
+}
+
+// servePreview writes an inline preview of a file the caller is already allowed to read.
+func (s *Service) servePreview(w http.ResponseWriter, node *access.NodeInfo) {
 	// Strictly allow ONLY safe passive formats for binary preview (NEVER HTML, JS, or SVG!)
 	switch node.MimeType {
 	case "image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf":
@@ -1162,11 +1195,60 @@ func (s *Service) HandleRestoreFileVersion(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	s.auditor.Record(r.Context(), audit.Event{
+		ActorUserID:   &p.UserID,
+		ActorUsername: p.Username,
+		IPAddress:     middleware.ClientIP(r.Context()),
+		UserAgent:     r.UserAgent(),
+		Action:        "file.version_restored",
+		TargetType:    "file",
+		TargetID:      fileID.String(),
+		TargetName:    node.Name,
+		Metadata:      map[string]any{"restored_version": targetVersion, "version": newVer},
+	})
+
 	updated, _, _ := s.resolver.ResolveNode(r.Context(), p.UserID, p.Role == "admin", fileID)
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{"file": updated})
 }
 
 // --- Trash, Restore & Permanent Deletion -------------------------------------
+
+// trashSubtree moves an item and everything in it to Trash. Parts an administrator removed earlier
+// stay separate entries, so restoring this item never brings them back.
+func (s *Service) trashSubtree(ctx context.Context, nodeID, actorID uuid.UUID, byAdmin bool) error {
+	_, err := s.pool.Exec(ctx, `
+		WITH RECURSIVE sub AS (
+			SELECT id FROM nodes WHERE id = $1
+			UNION ALL
+			SELECT c.id FROM nodes c JOIN sub s ON c.parent_id = s.id
+			WHERE c.removed_by_admin = FALSE
+		)
+		UPDATE nodes
+		SET
+			is_trashed = TRUE,
+			is_trash_root = (id = $1),
+			trashed_at = NOW(),
+			trashed_by = $2,
+			removed_by_admin = $3,
+			updated_at = NOW()
+		WHERE id IN (SELECT id FROM sub)
+	`, nodeID, actorID, byAdmin)
+	return err
+}
+
+// holdsAdminRemoval reports whether an administrator removed the item or anything inside it.
+func (s *Service) holdsAdminRemoval(ctx context.Context, nodeID uuid.UUID) (bool, error) {
+	var held bool
+	err := s.pool.QueryRow(ctx, `
+		WITH RECURSIVE sub AS (
+			SELECT id, removed_by_admin FROM nodes WHERE id = $1
+			UNION ALL
+			SELECT c.id, c.removed_by_admin FROM nodes c JOIN sub s ON c.parent_id = s.id
+		)
+		SELECT EXISTS(SELECT 1 FROM sub WHERE removed_by_admin)
+	`, nodeID).Scan(&held)
+	return held, err
+}
 
 func (s *Service) HandleTrashNode(w http.ResponseWriter, r *http.Request) {
 	p, _ := middleware.CurrentPrincipal(r.Context())
@@ -1190,22 +1272,7 @@ func (s *Service) HandleTrashNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_, err = s.pool.Exec(r.Context(), `
-		WITH RECURSIVE sub AS (
-			SELECT id FROM nodes WHERE id = $1
-			UNION ALL
-			SELECT c.id FROM nodes c JOIN sub s ON c.parent_id = s.id
-		)
-		UPDATE nodes
-		SET
-			is_trashed = TRUE,
-			is_trash_root = CASE WHEN id = $1 THEN TRUE ELSE FALSE END,
-			trashed_at = NOW(),
-			trashed_by = $2,
-			updated_at = NOW()
-		WHERE id IN (SELECT id FROM sub)
-	`, nodeID, p.UserID)
-	if err != nil {
+	if err := s.trashSubtree(r.Context(), nodeID, p.UserID, false); err != nil {
 		httputil.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "Failed to move item to Trash")
 		return
 	}
@@ -1232,7 +1299,7 @@ func (s *Service) HandleListTrash(w http.ResponseWriter, r *http.Request) {
 			n.id, n.parent_id, n.owner_id, COALESCE(u.display_name, ''),
 			n.team_drive_id, COALESCE(td.name, ''),
 			n.space_type, n.node_type, n.name, n.size_bytes, n.mime_type,
-			n.sha256_hex, n.version_num, n.trashed_at, n.created_at, n.updated_at
+			n.sha256_hex, n.version_num, n.trashed_at, n.created_at, n.updated_at, n.removed_by_admin
 		FROM nodes n
 		LEFT JOIN users u ON u.id = n.owner_id
 		LEFT JOIN team_drives td ON td.id = n.team_drive_id
@@ -1272,13 +1339,79 @@ func (s *Service) HandleListTrash(w http.ResponseWriter, r *http.Request) {
 			&it.ID, &it.ParentID, &it.OwnerID, &it.OwnerDisplayName,
 			&it.TeamDriveID, &it.TeamDriveName,
 			&it.SpaceType, &it.NodeType, &it.Name, &it.SizeBytes, &it.MimeType,
-			&it.SHA256Hex, &it.VersionNum, &it.TrashedAt, &it.CreatedAt, &it.UpdatedAt,
+			&it.SHA256Hex, &it.VersionNum, &it.TrashedAt, &it.CreatedAt, &it.UpdatedAt, &it.RemovedByAdmin,
 		); err == nil {
 			items = append(items, it)
 		}
 	}
 
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+// restoreSubtree brings an item back from Trash and returns the name it ended up with.
+func (s *Service) restoreSubtree(ctx context.Context, node *access.NodeInfo) (string, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback(ctx)
+
+	// If original parent is still trashed (or missing), restore directly to the space's root
+	targetParent := node.ParentID
+	if targetParent != nil {
+		var parentActive bool
+		_ = tx.QueryRow(ctx, `
+			SELECT EXISTS(SELECT 1 FROM nodes WHERE id = $1 AND is_trashed = FALSE)
+		`, *targetParent).Scan(&parentActive)
+		if !parentActive {
+			targetParent = nil
+		}
+	}
+
+	restoredName := node.Name
+	var collision bool
+	_ = tx.QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM nodes
+			WHERE is_trashed = FALSE
+			  AND id <> $5
+			  AND COALESCE(parent_id, '00000000-0000-0000-0000-000000000000'::uuid) = COALESCE($1, '00000000-0000-0000-0000-000000000000'::uuid)
+			  AND COALESCE(owner_id, '00000000-0000-0000-0000-000000000000'::uuid) = COALESCE($2, '00000000-0000-0000-0000-000000000000'::uuid)
+			  AND COALESCE(team_drive_id, '00000000-0000-0000-0000-000000000000'::uuid) = COALESCE($3, '00000000-0000-0000-0000-000000000000'::uuid)
+			  AND LOWER(name) = LOWER($4)
+		)
+	`, targetParent, node.OwnerID, node.TeamDriveID, restoredName, node.ID).Scan(&collision)
+	if collision {
+		if unique, err := findAvailableNameTx(ctx, tx, targetParent, node.OwnerID, node.TeamDriveID, restoredName); err == nil {
+			restoredName = unique
+		}
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE nodes SET parent_id = $2, name = $3 WHERE id = $1
+	`, node.ID, targetParent, restoredName); err != nil {
+		return "", err
+	}
+
+	_, err = tx.Exec(ctx, `
+		WITH RECURSIVE sub AS (
+			SELECT id FROM nodes WHERE id = $1
+			UNION ALL
+			SELECT c.id FROM nodes c JOIN sub s ON c.parent_id = s.id
+			WHERE c.is_trash_root = FALSE
+		)
+		UPDATE nodes
+		SET is_trashed = FALSE, is_trash_root = FALSE, trashed_at = NULL, trashed_by = NULL, removed_by_admin = FALSE, updated_at = NOW()
+		WHERE id IN (SELECT id FROM sub)
+	`, node.ID)
+	if err != nil {
+		return "", err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return "", err
+	}
+	return restoredName, nil
 }
 
 func (s *Service) HandleRestoreNode(w http.ResponseWriter, r *http.Request) {
@@ -1298,70 +1431,14 @@ func (s *Service) HandleRestoreNode(w http.ResponseWriter, r *http.Request) {
 		httputil.WriteJSON(w, http.StatusOK, map[string]any{"status": "active"})
 		return
 	}
+	if node.RemovedByAdmin && p.Role != "admin" {
+		httputil.WriteError(w, http.StatusForbidden, "REMOVED_BY_ADMIN", "An administrator removed this item. Only an administrator can restore it.")
+		return
+	}
 
-	tx, err := s.pool.Begin(r.Context())
+	restoredName, err := s.restoreSubtree(r.Context(), node)
 	if err != nil {
-		httputil.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "Transaction error")
-		return
-	}
-	defer tx.Rollback(r.Context())
-
-	// If original parent is still trashed (or missing), restore directly to the space's root
-	targetParent := node.ParentID
-	if targetParent != nil {
-		var parentActive bool
-		_ = tx.QueryRow(r.Context(), `
-			SELECT EXISTS(SELECT 1 FROM nodes WHERE id = $1 AND is_trashed = FALSE)
-		`, *targetParent).Scan(&parentActive)
-		if !parentActive {
-			targetParent = nil
-		}
-	}
-
-	restoredName := node.Name
-	var collision bool
-	_ = tx.QueryRow(r.Context(), `
-		SELECT EXISTS(
-			SELECT 1 FROM nodes
-			WHERE is_trashed = FALSE
-			  AND id <> $5
-			  AND COALESCE(parent_id, '00000000-0000-0000-0000-000000000000'::uuid) = COALESCE($1, '00000000-0000-0000-0000-000000000000'::uuid)
-			  AND COALESCE(owner_id, '00000000-0000-0000-0000-000000000000'::uuid) = COALESCE($2, '00000000-0000-0000-0000-000000000000'::uuid)
-			  AND COALESCE(team_drive_id, '00000000-0000-0000-0000-000000000000'::uuid) = COALESCE($3, '00000000-0000-0000-0000-000000000000'::uuid)
-			  AND LOWER(name) = LOWER($4)
-		)
-	`, targetParent, node.OwnerID, node.TeamDriveID, restoredName, nodeID).Scan(&collision)
-	if collision {
-		if unique, err := findAvailableNameTx(r.Context(), tx, targetParent, node.OwnerID, node.TeamDriveID, restoredName); err == nil {
-			restoredName = unique
-		}
-	}
-
-	if _, err := tx.Exec(r.Context(), `
-		UPDATE nodes SET parent_id = $2, name = $3 WHERE id = $1
-	`, nodeID, targetParent, restoredName); err != nil {
-		httputil.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "Failed to prepare item restore")
-		return
-	}
-
-	_, err = tx.Exec(r.Context(), `
-		WITH RECURSIVE sub AS (
-			SELECT id FROM nodes WHERE id = $1
-			UNION ALL
-			SELECT c.id FROM nodes c JOIN sub s ON c.parent_id = s.id
-			WHERE c.is_trash_root = FALSE
-		)
-		UPDATE nodes
-		SET is_trashed = FALSE, is_trash_root = FALSE, trashed_at = NULL, trashed_by = NULL, updated_at = NOW()
-		WHERE id IN (SELECT id FROM sub)
-	`, nodeID)
-	if err != nil {
-		httputil.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "Failed to restore item subtree")
-		return
-	}
-
-	if err := tx.Commit(r.Context()); err != nil {
-		httputil.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "Failed to commit restore")
+		httputil.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "Failed to restore item")
 		return
 	}
 
@@ -1396,6 +1473,18 @@ func (s *Service) HandlePermanentDeleteNode(w http.ResponseWriter, r *http.Reque
 	if !access.AtLeast(node.EffectivePermission, access.LevelManager) {
 		httputil.WriteError(w, http.StatusForbidden, "ACCESS_DENIED", "Owner or Manager permission is required for permanent deletion")
 		return
+	}
+
+	if p.Role != "admin" {
+		held, err := s.holdsAdminRemoval(r.Context(), nodeID)
+		if err != nil {
+			httputil.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "Failed to check item")
+			return
+		}
+		if held {
+			httputil.WriteError(w, http.StatusForbidden, "REMOVED_BY_ADMIN", "An administrator removed this item or something inside it. Only an administrator can delete it.")
+			return
+		}
 	}
 
 	if err := storage.PurgeNodeSubtree(r.Context(), s.pool, nodeID); err != nil {
@@ -1446,6 +1535,10 @@ func (s *Service) HandleEmptyTrash(w http.ResponseWriter, r *http.Request) {
 
 	purged := 0
 	for _, id := range ids {
+		// Items an administrator removed stay until an administrator or retention clears them.
+		if held, err := s.holdsAdminRemoval(r.Context(), id); err != nil || (held && p.Role != "admin") {
+			continue
+		}
 		if err := storage.PurgeNodeSubtree(r.Context(), s.pool, id); err == nil {
 			purged++
 		}

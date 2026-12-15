@@ -24,6 +24,7 @@ func (s *Service) ShareLinkManagementRoutes() chi.Router {
 	r := chi.NewRouter()
 	r.Get("/", s.HandleListMyShareLinks)
 	r.Post("/", s.HandleCreateShareLink)
+	r.Patch("/{id}", s.HandleUpdateShareLink)
 	r.Delete("/{id}", s.HandleDeactivateShareLink)
 	return r
 }

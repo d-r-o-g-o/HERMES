@@ -228,6 +228,19 @@ func (s *Service) ensureRelativeFolderChain(
 			return nil, err
 		}
 		currParent = &createdID
+
+		if p, ok := middleware.CurrentPrincipal(ctx); ok {
+			s.auditor.Record(ctx, audit.Event{
+				ActorUserID:   &p.UserID,
+				ActorUsername: p.Username,
+				IPAddress:     middleware.ClientIP(ctx),
+				Action:        "folder.created",
+				TargetType:    "folder",
+				TargetID:      createdID.String(),
+				TargetName:    cleanSeg,
+				Metadata:      map[string]any{"source": "folder_upload"},
+			})
+		}
 	}
 
 	return currParent, nil

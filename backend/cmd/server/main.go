@@ -21,6 +21,7 @@ import (
 	"hermes/backend/internal/db"
 	"hermes/backend/internal/httputil"
 	"hermes/backend/internal/middleware"
+	"hermes/backend/internal/reports"
 	"hermes/backend/internal/shares"
 	"hermes/backend/internal/storage"
 	"hermes/backend/internal/vfs"
@@ -69,6 +70,7 @@ func main() {
 	adminSvc := admin.NewService(pool, cfg, netGuard, gc, auditor)
 	vfsSvc := vfs.NewService(pool, cfg, storageEngine, gc, resolver, auditor)
 	sharesSvc := shares.NewService(pool, cfg, storageEngine, gc, resolver, vfsSvc, auditor)
+	reportsSvc := reports.NewService(pool, resolver, auditor)
 
 	r := chi.NewRouter()
 	r.Use(chimw.Recoverer)
@@ -112,6 +114,9 @@ func main() {
 			protected.Post("/auth/tokens", authSvc.HandleCreateToken)
 			protected.Delete("/auth/tokens/{id}", authSvc.HandleRevokeToken)
 
+			protected.Get("/auth/sessions", authSvc.HandleListSessions)
+			protected.Delete("/auth/sessions/{id}", authSvc.HandleRevokeSession)
+
 			protected.Get("/directory/targets", authSvc.HandleDirectoryTargets)
 
 			// Stage 3: Resumable Multi-GB Storage & Virtual Filesystem Routes
@@ -124,7 +129,13 @@ func main() {
 			protected.Mount("/shares", sharesSvc.ShareRoutes())
 			protected.Mount("/share-links", sharesSvc.ShareLinkManagementRoutes())
 
-			protected.Mount("/admin", adminSvc.Routes())
+			// Content reports: anyone signed in can file one, only administrators can read them
+			protected.Post("/reports", reportsSvc.HandleCreate)
+
+			adminRoutes := adminSvc.Routes()
+			adminRoutes.Mount("/files", vfsSvc.ReviewRoutes())
+			adminRoutes.Mount("/reports", reportsSvc.AdminRoutes())
+			protected.Mount("/admin", adminRoutes)
 		})
 	})
 

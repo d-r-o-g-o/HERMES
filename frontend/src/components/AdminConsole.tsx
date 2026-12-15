@@ -1,840 +1,981 @@
-import React, { useEffect, useState } from 'react';
-import {
-  ShieldCheck,
-  Users,
-  HardDrive,
-  ScrollText,
-  RefreshCw,
-  UserPlus,
-  FolderKanban,
-  Trash2,
-  KeyRound,
-} from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { ChevronDown, Plus, Search, Trash2, UserPlus } from 'lucide-react';
 import { apiFetch, ApiError } from '../api/client';
-import type {
-  AdminGroup,
-  AdminOverview,
-  AdminUser,
-  AuditLogItem,
-  RuntimeSettings,
-  TeamDrive,
-} from '../types';
+import type { AdminTab, Route } from '../router';
+import type { AdminGroup, AdminOverview, AdminUser, ConflictPolicy, RuntimeSettings, TeamDrive } from '../types';
 import { formatBytes, formatDateTime } from '../utils/format';
-import { PasswordInput } from './PasswordInput';
+import { AdminFiles } from './AdminFiles';
+import { AdminReports } from './AdminReports';
+import { AuditLog } from './AuditLog';
 import { CustomSelect } from './CustomSelect';
+import { DataTable } from './DataTable';
+import { useFeedback } from './Feedback';
+import { PasswordInput } from './PasswordInput';
+import { UserAnalyticsPanel } from './UserAnalyticsPanel';
+import { Alert, Modal, PageHeader, Pill, ProgressBar, quotaTone, Spinner } from './ui';
+
+const GIB = 1073741824;
 
 interface AdminConsoleProps {
+  route: Extract<Route, { name: 'admin' }>;
+  navigate: (route: Route) => void;
+  openReports: number;
+  onReportsChanged: () => void;
+  currentUserId: string;
+  clientIp: string;
+  revision: number;
   onTeamDrivesChanged: () => void;
 }
 
-export const AdminConsole: React.FC<AdminConsoleProps> = ({ onTeamDrivesChanged }) => {
-  const [tab, setTab] = useState<'overview' | 'users' | 'groups' | 'security'>('overview');
-  const [overview, setOverview] = useState<AdminOverview | null>(null);
-  const [users, setUsers] = useState<AdminUser[]>([]);
-  const [groups, setGroups] = useState<AdminGroup[]>([]);
-  const [teamDrives, setTeamDrives] = useState<TeamDrive[]>([]);
-  const [settings, setSettings] = useState<RuntimeSettings | null>(null);
-  const [baselineCidrs, setBaselineCidrs] = useState('');
-  const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
-  const [auditSearch, setAuditSearch] = useState('');
-  const [banner, setBanner] = useState('');
+interface AdminData {
+  overview: AdminOverview;
+  users: AdminUser[];
+  groups: AdminGroup[];
+  teamDrives: TeamDrive[];
+  settings: RuntimeSettings;
+  baselineCidrs: string;
+}
+
+const TABS: Array<{ id: AdminTab; label: string }> = [
+  { id: 'overview', label: 'Overview' },
+  { id: 'users', label: 'Users & Quotas' },
+  { id: 'files', label: 'All Files' },
+  { id: 'reports', label: 'Reports' },
+  { id: 'groups', label: 'Groups & Team Drives' },
+  { id: 'network', label: 'Subnet CIDR Allowlist' },
+  { id: 'audit', label: 'System Audit Log' },
+];
+
+/** Runs a mutation, then reports success or the server's own error text. */
+type Mutate = (success: string, work: () => Promise<unknown>) => Promise<boolean>;
+
+export const AdminConsole: React.FC<AdminConsoleProps> = ({
+  route,
+  navigate,
+  openReports,
+  onReportsChanged,
+  currentUserId,
+  clientIp,
+  revision,
+  onTeamDrivesChanged,
+}) => {
+  const { tab } = route;
+  const { toast } = useFeedback();
+  const [data, setData] = useState<AdminData | null>(null);
   const [error, setError] = useState('');
 
-  // Create User state
-  const [uUsername, setUUsername] = useState('');
-  const [uEmail, setUEmail] = useState('');
-  const [uDisplay, setUDisplay] = useState('');
-  const [uTempPw, setUTempPw] = useState('');
-  const [uRole, setURole] = useState<'member' | 'admin'>('member');
-  const [uQuotaGB, setUQuotaGB] = useState('50');
-  const [resetTargetUser, setResetTargetUser] = useState<AdminUser | null>(null);
-  const [resetTempPw, setResetTempPw] = useState('');
-
-  // Create Group / Team Drive state
-  const [gName, setGName] = useState('');
-  const [gDesc, setGDesc] = useState('');
-  const [tdName, setTdName] = useState('');
-  const [tdDesc, setTdDesc] = useState('');
-  const [tdQuotaGB, setTdQuotaGB] = useState('100');
-
-  // Settings form state
-  const [sCidrs, setSCidrs] = useState('');
-  const [sMaxUploadGB, setSMaxUploadGB] = useState('50');
-  const [sDefaultQuotaGB, setSDefaultQuotaGB] = useState('50');
-  const [sTrashDays, setSTrashDays] = useState('30');
-  const [sPolicy, setSPolicy] = useState<'auto_rename' | 'overwrite' | 'reject'>('auto_rename');
-
-  const loadAll = async () => {
-    setError('');
+  const load = useCallback(async () => {
     try {
-      const [ov, us, gr, td, st, al] = await Promise.all([
+      const [overview, users, groups, drives, settings] = await Promise.all([
         apiFetch<AdminOverview>('/api/v1/admin/overview'),
         apiFetch<{ users: AdminUser[] }>('/api/v1/admin/users'),
         apiFetch<{ groups: AdminGroup[] }>('/api/v1/admin/groups'),
         apiFetch<{ team_drives: TeamDrive[] }>('/api/v1/team-drives'),
         apiFetch<{ baseline_allowed_cidrs: string; settings: RuntimeSettings }>('/api/v1/admin/settings'),
-        apiFetch<{ logs: AuditLogItem[] }>(
-          `/api/v1/admin/audit-logs?limit=80&q=${encodeURIComponent(auditSearch)}`
-        ),
       ]);
-      setOverview(ov);
-      setUsers(us.users || []);
-      setGroups(gr.groups || []);
-      setTeamDrives(td.team_drives || []);
-      setSettings(st.settings);
-      setBaselineCidrs(st.baseline_allowed_cidrs);
-      setAuditLogs(al.logs || []);
-
-      setSCidrs(st.settings.allowed_cidrs);
-      setSMaxUploadGB(String(Math.max(1, Math.round(st.settings.max_upload_size_bytes / 1073741824))));
-      setSDefaultQuotaGB(String(Math.max(1, Math.round(st.settings.default_user_quota_bytes / 1073741824))));
-      setSTrashDays(String(st.settings.trash_retention_days));
-      setSPolicy(st.settings.default_conflict_policy);
+      setData({
+        overview,
+        users: users.users || [],
+        groups: groups.groups || [],
+        teamDrives: drives.team_drives || [],
+        settings: settings.settings,
+        baselineCidrs: settings.baseline_allowed_cidrs,
+      });
+      setError('');
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Failed to load admin console');
+      setError(err instanceof ApiError ? err.message : 'Failed to load administration data');
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load, revision]);
+
+  const mutate: Mutate = async (success, work) => {
+    try {
+      await work();
+      toast(success);
+      await load();
+      return true;
+    } catch (err) {
+      toast(err instanceof ApiError ? err.message : 'The change could not be saved');
+      return false;
     }
   };
 
-  useEffect(() => {
-    void loadAll();
-  }, [auditSearch]);
+  return (
+    <div className="p-4 md:p-6">
+      <PageHeader title="System & User Administration" />
+      <div role="tablist" className="mb-5 border-b border-line flex gap-6 overflow-x-auto">
+        {TABS.map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            role="tab"
+            aria-selected={tab === t.id}
+            onClick={() => navigate({ name: 'admin', tab: t.id })}
+            className={`h-10 shrink-0 border-b-2 text-sm font-medium transition-colors ${
+              tab === t.id ? 'border-brand text-ink' : 'border-transparent text-ink-sub hover:text-ink'
+            }`}
+          >
+            {t.label}
+            {t.id === 'reports' && openReports > 0 && (
+              <span className="ml-1.5 inline-block min-w-[18px] px-1.5 rounded-full bg-danger/[0.16] text-2xs leading-[18px] text-danger">
+                {openReports}
+              </span>
+            )}
+          </button>
+        ))}
+      </div>
 
-  const notify = (msg: string) => {
-    setBanner(msg);
-    setTimeout(() => setBanner(''), 3500);
+      {error && <Alert className="mb-5">{error}</Alert>}
+
+      {tab === 'audit' ? (
+        <AuditLog revision={revision} />
+      ) : tab === 'reports' ? (
+        <AdminReports
+          revision={revision}
+          onOpenFolder={(userId, folderId) => navigate({ name: 'admin', tab: 'files', userId, folderId })}
+          onReportsChanged={onReportsChanged}
+        />
+      ) : !data ? (
+        !error && (
+          <div className="py-20 flex justify-center text-ink-mute">
+            <Spinner className="w-6 h-6" />
+          </div>
+        )
+      ) : tab === 'overview' ? (
+        <Overview data={data.overview} onReload={load} />
+      ) : tab === 'users' ? (
+        <UsersTab
+          users={data.users}
+          defaultQuotaGiB={Math.max(1, Math.round(data.settings.default_user_quota_bytes / GIB))}
+          currentUserId={currentUserId}
+          mutate={mutate}
+          reload={load}
+          revision={revision}
+          onReviewFiles={(userId) => navigate({ name: 'admin', tab: 'files', userId })}
+        />
+      ) : tab === 'files' ? (
+        <AdminFiles
+          users={data.users}
+          userId={route.userId || null}
+          folderId={route.folderId || null}
+          onNavigate={(userId, folderId) => navigate({ name: 'admin', tab: 'files', userId, folderId })}
+          revision={revision}
+          onReportsChanged={onReportsChanged}
+        />
+      ) : tab === 'groups' ? (
+        <GroupsTab data={data} mutate={mutate} onTeamDrivesChanged={onTeamDrivesChanged} />
+      ) : (
+        <NetworkTab data={data} clientIp={clientIp} mutate={mutate} />
+      )}
+    </div>
+  );
+};
+
+// --- Overview ----------------------------------------------------------------
+
+const Stat: React.FC<{ label: string; value: string | number; note: string }> = ({ label, value, note }) => (
+  <div className="card p-4">
+    <div className="text-xs text-ink-sub">{label}</div>
+    <div className="mt-1 text-xl font-semibold text-ink">{value}</div>
+    <div className="mt-0.5 text-2xs text-ink-mute">{note}</div>
+  </div>
+);
+
+const Overview: React.FC<{ data: AdminOverview; onReload: () => Promise<void> }> = ({ data, onReload }) => {
+  const { toast } = useFeedback();
+  const [busy, setBusy] = useState(false);
+
+  const runGC = async () => {
+    setBusy(true);
+    try {
+      const { stats } = await apiFetch<{
+        stats: { expired_uploads_cleaned: number; orphan_blobs_deleted: number; bytes_reclaimed: number };
+      }>('/api/v1/admin/maintenance/gc', { method: 'POST' });
+      toast(
+        `Cleanup done: ${stats.expired_uploads_cleaned} stale uploads, ${stats.orphan_blobs_deleted} unused blobs, ${formatBytes(stats.bytes_reclaimed)} freed`
+      );
+      await onReload();
+    } catch (err) {
+      toast(err instanceof ApiError ? err.message : 'Cleanup failed');
+    } finally {
+      setBusy(false);
+    }
   };
 
-  const handleRunGC = async () => {
-    const res = await apiFetch<{ stats: any }>('/api/v1/admin/maintenance/gc', { method: 'POST' });
-    notify(
-      `GC complete: ${res.stats.expired_uploads_cleaned} stale uploads, ${res.stats.orphan_blobs_deleted} orphan blobs (${formatBytes(res.stats.bytes_reclaimed)} reclaimed)`
-    );
-    await loadAll();
+  return (
+    <div className="space-y-5">
+      <div className="grid sm:grid-cols-2 xl:grid-cols-4 gap-4">
+        <Stat
+          label="Free disk space"
+          value={formatBytes(data.storage.disk_available_bytes)}
+          note={`of ${formatBytes(data.storage.disk_total_bytes)} on the storage volume`}
+        />
+        <Stat
+          label="Stored after deduplication"
+          value={formatBytes(data.storage.physical_blob_bytes)}
+          note={`${formatBytes(data.storage.logical_used_bytes)} counted against user quotas`}
+        />
+        <Stat
+          label="Active accounts"
+          value={`${data.users.active} of ${data.users.total}`}
+          note={`${data.counts.groups} groups · ${data.counts.team_drives} Team Drives`}
+        />
+        <Stat
+          label="Active files"
+          value={data.counts.active_files.toLocaleString()}
+          note={`${data.counts.active_uploads} uploads in progress · ${data.counts.trashed_items} items in Trash`}
+        />
+      </div>
+      <div className="card p-5 flex flex-wrap items-center justify-between gap-4">
+        <div className="max-w-xl">
+          <h2 className="text-base font-semibold text-ink">Storage cleanup</h2>
+          <p className="mt-0.5 text-sm text-ink-sub">
+            Removes abandoned uploads, Trash items past their retention period, and file data nothing refers to any more.
+            Runs on its own every 15 minutes.
+          </p>
+        </div>
+        <button type="button" disabled={busy} onClick={runGC} className="btn-secondary">
+          {busy && <Spinner />}
+          Run Cleanup Now
+        </button>
+      </div>
+    </div>
+  );
+};
+
+// --- Users -------------------------------------------------------------------
+
+const UsersTab: React.FC<{
+  users: AdminUser[];
+  defaultQuotaGiB: number;
+  currentUserId: string;
+  mutate: Mutate;
+  reload: () => Promise<void>;
+  revision: number;
+  onReviewFiles: (userId: string) => void;
+}> = ({ users, defaultQuotaGiB, currentUserId, mutate, reload, revision, onReviewFiles }) => {
+  const { confirm, prompt } = useFeedback();
+  const [query, setQuery] = useState('');
+  const [provisioning, setProvisioning] = useState(false);
+  const [resetting, setResetting] = useState<AdminUser | null>(null);
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+
+  const q = query.trim().toLowerCase();
+  const visible = q
+    ? users.filter((u) => [u.username, u.display_name, u.email].some((v) => v.toLowerCase().includes(q)))
+    : users;
+
+  const patchUser = (u: AdminUser, success: string, body: object) =>
+    mutate(success, () => apiFetch(`/api/v1/admin/users/${u.id}`, { method: 'PATCH', body: JSON.stringify(body) }));
+
+  const editQuota = async (u: AdminUser) => {
+    const raw = await prompt({
+      title: `Storage quota for @${u.username}`,
+      label: 'Quota (GiB)',
+      type: 'number',
+      min: 0,
+      initial: String(Math.round(u.quota_bytes / GIB)),
+      confirmLabel: 'Save Quota',
+    });
+    if (raw === null) return;
+    const gib = Number(raw);
+    if (Number.isFinite(gib) && gib >= 0) {
+      await patchUser(u, `Quota updated for @${u.username}`, { quota_bytes: Math.round(gib * GIB) });
+    }
   };
 
-  const handleCreateUser = async (e: React.FormEvent) => {
+  const toggleActive = async (u: AdminUser) => {
+    if (
+      u.is_active &&
+      !(await confirm({
+        title: `Suspend @${u.username}?`,
+        body: 'They are signed out everywhere and cannot sign in or use their tokens until you reactivate the account. Their files are kept.',
+        confirmLabel: 'Suspend User',
+        danger: true,
+      }))
+    )
+      return;
+    await patchUser(u, `@${u.username} ${u.is_active ? 'suspended' : 'reactivated'}`, { is_active: !u.is_active });
+  };
+
+  return (
+    <>
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="relative w-full max-w-[320px]">
+          <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-ink-mute" />
+          <input
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Find by name, username or email"
+            aria-label="Find users"
+            className="input !pl-9"
+          />
+        </div>
+        <button type="button" onClick={() => setProvisioning(true)} className="btn-primary">
+          <UserPlus className="w-4 h-4" />
+          Provision User
+        </button>
+      </div>
+
+      <DataTable
+        label="Users and quotas"
+        rows={visible}
+        rowKey={(u) => u.id}
+        empty={`No users match “${query}”.`}
+        renderExpanded={(u) =>
+          u.id === expandedId && (
+            <UserAnalyticsPanel user={u} revision={revision} onReviewFiles={() => onReviewFiles(u.id)} />
+          )
+        }
+        columns={[
+          {
+            key: 'user',
+            header: 'User & Handle',
+            minWidth: 210,
+            cell: (u) => (
+              <button
+                type="button"
+                aria-expanded={u.id === expandedId}
+                title={`${u.display_name} · @${u.username} · ${u.email}`}
+                onClick={() => setExpandedId(u.id === expandedId ? null : u.id)}
+                className="name-block rounded-md text-left hover:[&_.text-ink]:text-brand-hover"
+              >
+                <ChevronDown
+                  className={`w-4 h-4 shrink-0 text-ink-sub transition-transform ${u.id === expandedId ? '' : '-rotate-90'}`}
+                />
+                <span className="min-w-0">
+                  <span className="block truncate font-medium text-ink">{u.display_name}</span>
+                  <span className="block truncate text-2xs text-ink-mute">
+                    @{u.username} · {u.email}
+                  </span>
+                </span>
+              </button>
+            ),
+          },
+          {
+            key: 'role',
+            header: 'Role',
+            width: 110,
+            drop: 2,
+            cell: (u) => <Pill tone={u.role === 'admin' ? 'brand' : 'neutral'}>{u.role === 'admin' ? 'Admin' : 'Member'}</Pill>,
+          },
+          {
+            key: 'quota',
+            header: 'Storage Used / Quota',
+            width: 190,
+            drop: 4,
+            cell: (u) => {
+              const pct = u.quota_bytes > 0 ? (u.used_bytes / u.quota_bytes) * 100 : 0;
+              return (
+                <div className="w-[150px]">
+                  <div className="mb-1.5 text-xs whitespace-nowrap">
+                    {formatBytes(u.used_bytes)} / {formatBytes(u.quota_bytes)}
+                  </div>
+                  <ProgressBar value={pct} tone={quotaTone(pct)} label={`Storage used by ${u.username}`} />
+                </div>
+              );
+            },
+          },
+          {
+            key: 'status',
+            header: 'Status',
+            width: 120,
+            drop: 3,
+            cell: (u) => (u.is_active ? <Pill tone="ok">Active</Pill> : <Pill tone="danger">Suspended</Pill>),
+          },
+          {
+            key: 'login',
+            header: 'Last Login',
+            width: 190,
+            drop: 1,
+            cell: (u) =>
+              u.last_login_at ? (
+                <span>
+                  <span className="whitespace-nowrap">{formatDateTime(u.last_login_at)}</span>
+                  <span className="block font-mono text-2xs text-ink-mute">{u.last_login_ip}</span>
+                </span>
+              ) : (
+                'Never'
+              ),
+          },
+          {
+            key: 'actions',
+            header: 'Actions',
+            width: 320,
+            cell: (u) => (
+              <>
+                <button type="button" className="btn-secondary btn-sm" onClick={() => editQuota(u)}>
+                  Edit Quota
+                </button>
+                <button type="button" className="btn-secondary btn-sm" onClick={() => setResetting(u)}>
+                  Reset Password
+                </button>
+                <button
+                  type="button"
+                  disabled={u.id === currentUserId}
+                  title={u.id === currentUserId ? 'You cannot suspend your own account' : undefined}
+                  className={`${u.is_active ? 'btn-danger' : 'btn-secondary'} btn-sm`}
+                  onClick={() => toggleActive(u)}
+                >
+                  {u.is_active ? 'Suspend' : 'Activate'}
+                </button>
+              </>
+            ),
+          },
+        ]}
+      />
+
+      {provisioning && (
+        <ProvisionUserModal
+          defaultQuotaGiB={defaultQuotaGiB}
+          onClose={() => setProvisioning(false)}
+          onCreated={() => {
+            setProvisioning(false);
+            void reload();
+          }}
+        />
+      )}
+      {resetting && <ResetPasswordModal user={resetting} onClose={() => setResetting(null)} />}
+    </>
+  );
+};
+
+const ProvisionUserModal: React.FC<{ defaultQuotaGiB: number; onClose: () => void; onCreated: () => void }> = ({
+  defaultQuotaGiB,
+  onClose,
+  onCreated,
+}) => {
+  const { toast } = useFeedback();
+  const [form, setForm] = useState({ username: '', email: '', display: '', password: '', quota: String(defaultQuotaGiB), role: 'member' });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const set = (patch: Partial<typeof form>) => setForm((f) => ({ ...f, ...patch }));
+
+  const submit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setBusy(true);
     setError('');
     try {
       await apiFetch('/api/v1/admin/users', {
         method: 'POST',
         body: JSON.stringify({
-          username: uUsername,
-          email: uEmail,
-          display_name: uDisplay || uUsername,
-          temporary_password: uTempPw,
-          role: uRole,
-          quota_bytes: Number(uQuotaGB) * 1073741824,
+          username: form.username,
+          email: form.email,
+          display_name: form.display || form.username,
+          temporary_password: form.password,
+          role: form.role,
+          quota_bytes: Number(form.quota) * GIB,
           must_change_password: true,
         }),
       });
-      setUUsername('');
-      setUEmail('');
-      setUDisplay('');
-      setUTempPw('');
-      notify('Internal user account created.');
-      await loadAll();
+      toast(`Account @${form.username} created`);
+      onCreated();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Failed to create user');
-    }
-  };
-
-  const handleToggleUserActive = async (u: AdminUser) => {
-    try {
-      await apiFetch(`/api/v1/admin/users/${u.id}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ is_active: !u.is_active }),
-      });
-      await loadAll();
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Failed to update user');
-    }
-  };
-
-  const handleResetUserPassword = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!resetTargetUser || !resetTempPw) return;
-    try {
-      await apiFetch(`/api/v1/admin/users/${resetTargetUser.id}/reset-password`, {
-        method: 'POST',
-        body: JSON.stringify({ temporary_password: resetTempPw, must_change_password: true }),
-      });
-      notify(`Reset password for @${resetTargetUser.username}`);
-      setResetTargetUser(null);
-      setResetTempPw('');
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Failed to reset password');
-    }
-  };
-
-  const handleUpdateUserQuota = async (u: AdminUser) => {
-    const currGB = Math.round(u.quota_bytes / 1073741824);
-    const next = window.prompt(`Storage quota in GiB for @${u.username}:`, String(currGB));
-    if (next === null) return;
-    const gb = Number(next);
-    if (Number.isNaN(gb) || gb < 0) return;
-    await apiFetch(`/api/v1/admin/users/${u.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ quota_bytes: Math.round(gb * 1073741824) }),
-    });
-    await loadAll();
-  };
-
-  const handleCreateGroup = async (e: React.FormEvent) => {
-    e.preventDefault();
-    try {
-      await apiFetch('/api/v1/admin/groups', {
-        method: 'POST',
-        body: JSON.stringify({ name: gName, description: gDesc }),
-      });
-      setGName('');
-      setGDesc('');
-      notify('Group created.');
-      await loadAll();
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Failed to create group');
-    }
-  };
-
-  const handleToggleGroupMember = async (group: AdminGroup, userId: string) => {
-    const existing = new Set(group.members.map((m) => m.user_id));
-    if (existing.has(userId)) existing.delete(userId);
-    else existing.add(userId);
-
-    await apiFetch(`/api/v1/admin/groups/${group.id}/members`, {
-      method: 'PUT',
-      body: JSON.stringify({ user_ids: Array.from(existing) }),
-    });
-    await loadAll();
-  };
-
-  const handleCreateTeamDrive = async (e: React.FormEvent) => {
-    e.preventDefault();
-    try {
-      await apiFetch('/api/v1/team-drives', {
-        method: 'POST',
-        body: JSON.stringify({
-          name: tdName,
-          description: tdDesc,
-          quota_bytes: Number(tdQuotaGB) * 1073741824,
-        }),
-      });
-      setTdName('');
-      setTdDesc('');
-      notify('Team Drive created.');
-      onTeamDrivesChanged();
-      await loadAll();
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Failed to create Team Drive');
-    }
-  };
-
-  const handleSaveSettings = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError('');
-    try {
-      await apiFetch('/api/v1/admin/settings', {
-        method: 'PUT',
-        body: JSON.stringify({
-          allowed_cidrs: sCidrs,
-          max_upload_size_bytes: Number(sMaxUploadGB) * 1073741824,
-          default_user_quota_bytes: Number(sDefaultQuotaGB) * 1073741824,
-          trash_retention_days: Number(sTrashDays),
-          default_conflict_policy: sPolicy,
-        }),
-      });
-      notify('Network & storage security policies updated live.');
-      await loadAll();
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Failed to update settings');
+      setBusy(false);
     }
   };
 
   return (
-    <div className="p-6 max-w-6xl mx-auto space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
+    <Modal title="Provision User" subtitle="They choose their own password at first sign-in." onClose={onClose}>
+      <form onSubmit={submit} className="grid sm:grid-cols-2 gap-4">
+        {error && <Alert className="sm:col-span-2">{error}</Alert>}
+        <label className="block">
+          <span className="field-label">Username</span>
+          <input autoFocus required value={form.username} onChange={(e) => set({ username: e.target.value })} className="input" />
+        </label>
+        <label className="block">
+          <span className="field-label">Display Name</span>
+          <input value={form.display} onChange={(e) => set({ display: e.target.value })} placeholder="Same as username" className="input" />
+        </label>
+        <label className="block sm:col-span-2">
+          <span className="field-label">Email</span>
+          <input type="email" required value={form.email} onChange={(e) => set({ email: e.target.value })} className="input" />
+        </label>
+        <label className="block sm:col-span-2">
+          <span className="field-label">Temporary Password (min 8 characters)</span>
+          <PasswordInput
+            required
+            minLength={8}
+            autoComplete="new-password"
+            value={form.password}
+            onChange={(e) => set({ password: e.target.value })}
+          />
+        </label>
+        <label className="block">
+          <span className="field-label">Quota (GiB)</span>
+          <input type="number" min={1} required value={form.quota} onChange={(e) => set({ quota: e.target.value })} className="input" />
+        </label>
         <div>
-          <h2 className="text-lg font-semibold text-white">Administrator Control Panel</h2>
-          <p className="text-xs text-slate-400">
-            Manage internal accounts, quotas, groups, Team Drives, subnet policy, and security audit trails.
-          </p>
+          <span className="field-label">Role</span>
+          <CustomSelect
+            value={form.role}
+            onChange={(role) => set({ role })}
+            ariaLabel="Role"
+            options={[
+              { value: 'member', label: 'Member', description: 'Uses the drive, no administration' },
+              { value: 'admin', label: 'Admin', description: 'Controls users, quotas and network policy' },
+            ]}
+          />
         </div>
-        <button
-          onClick={() => void loadAll()}
-          className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 inline-flex items-center gap-1.5"
-        >
-          <RefreshCw className="w-3.5 h-3.5" />
-          <span>Refresh</span>
-        </button>
-      </div>
-
-      {banner && (
-        <div className="p-3 rounded-xl bg-emerald-950/60 border border-emerald-700 text-emerald-200 text-xs">
-          {banner}
+        <div className="sm:col-span-2 flex justify-end gap-2">
+          <button type="button" className="btn-secondary" onClick={onClose}>
+            Cancel
+          </button>
+          <button type="submit" disabled={busy} className="btn-primary">
+            {busy && <Spinner />}
+            Create User
+          </button>
         </div>
-      )}
-      {error && (
-        <div className="p-3 rounded-xl bg-rose-950/60 border border-rose-800 text-rose-200 text-xs">{error}</div>
-      )}
+      </form>
+    </Modal>
+  );
+};
 
-      <div className="flex flex-wrap gap-2 border-b border-slate-800 pb-3 text-xs font-medium">
-        {[
-          { id: 'overview', label: 'Storage & Overview', icon: HardDrive },
-          { id: 'users', label: `Users & Quotas (${users.length})`, icon: Users },
-          { id: 'groups', label: `Groups & Team Drives`, icon: FolderKanban },
-          { id: 'security', label: 'Network Policy & Audit Logs', icon: ShieldCheck },
-        ].map((t) => {
-          const Icon = t.icon;
+const ResetPasswordModal: React.FC<{ user: AdminUser; onClose: () => void }> = ({ user, onClose }) => {
+  const { toast } = useFeedback();
+  const [password, setPassword] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      await apiFetch(`/api/v1/admin/users/${user.id}/reset-password`, {
+        method: 'POST',
+        body: JSON.stringify({ temporary_password: password, must_change_password: true }),
+      });
+      toast(`Password reset for @${user.username}`);
+      onClose();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to reset password');
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal
+      title={`Reset Password for @${user.username}`}
+      subtitle="Signs them out everywhere. They set a new password at next sign-in."
+      width={420}
+      onClose={onClose}
+    >
+      <form onSubmit={submit} className="space-y-4">
+        {error && <Alert>{error}</Alert>}
+        <label className="block">
+          <span className="field-label">New Temporary Password (min 8 characters)</span>
+          <PasswordInput
+            autoFocus
+            required
+            minLength={8}
+            autoComplete="new-password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+          />
+        </label>
+        <div className="flex justify-end gap-2">
+          <button type="button" className="btn-secondary" onClick={onClose}>
+            Cancel
+          </button>
+          <button type="submit" disabled={busy} className="btn-danger">
+            {busy && <Spinner />}
+            Reset Password
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+};
+
+// --- Groups & Team Drives ----------------------------------------------------
+
+const GroupsTab: React.FC<{ data: AdminData; mutate: Mutate; onTeamDrivesChanged: () => void }> = ({
+  data,
+  mutate,
+  onTeamDrivesChanged,
+}) => {
+  const { confirm } = useFeedback();
+  const [group, setGroup] = useState({ name: '', description: '' });
+  const [drive, setDrive] = useState({ name: '', description: '', quota: '100' });
+
+  const createGroup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const ok = await mutate('Group created', () =>
+      apiFetch('/api/v1/admin/groups', { method: 'POST', body: JSON.stringify(group) })
+    );
+    if (ok) setGroup({ name: '', description: '' });
+  };
+
+  const deleteGroup = async (g: AdminGroup) => {
+    const ok = await confirm({
+      title: 'Delete this group?',
+      body: (
+        <>
+          Members of <strong className="text-ink">{g.name}</strong> lose any access they had only through it. User accounts
+          are not affected.
+        </>
+      ),
+      confirmLabel: 'Delete Group',
+      danger: true,
+    });
+    if (ok) await mutate('Group deleted', () => apiFetch(`/api/v1/admin/groups/${g.id}`, { method: 'DELETE' }));
+  };
+
+  const toggleMember = (g: AdminGroup, u: AdminUser) => {
+    const ids = new Set(g.members.map((m) => m.user_id));
+    const removing = ids.delete(u.id);
+    if (!removing) ids.add(u.id);
+    void mutate(`@${u.username} ${removing ? 'removed from' : 'added to'} ${g.name}`, () =>
+      apiFetch(`/api/v1/admin/groups/${g.id}/members`, { method: 'PUT', body: JSON.stringify({ user_ids: [...ids] }) })
+    );
+  };
+
+  const createDrive = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const ok = await mutate('Team Drive created', () =>
+      apiFetch('/api/v1/team-drives', {
+        method: 'POST',
+        body: JSON.stringify({ name: drive.name, description: drive.description, quota_bytes: Number(drive.quota) * GIB }),
+      })
+    );
+    if (ok) {
+      setDrive({ name: '', description: '', quota: '100' });
+      onTeamDrivesChanged();
+    }
+  };
+
+  const deleteDrive = async (td: TeamDrive) => {
+    const ok = await confirm({
+      title: 'Delete this Team Drive?',
+      body: (
+        <>
+          <strong className="text-ink">{td.name}</strong> and all {formatBytes(td.used_bytes)} of files inside it are
+          permanently deleted. They do not go to Trash and cannot be recovered.
+        </>
+      ),
+      confirmLabel: 'Delete Team Drive',
+      danger: true,
+    });
+    if (ok && (await mutate('Team Drive deleted', () => apiFetch(`/api/v1/team-drives/${td.id}`, { method: 'DELETE' })))) {
+      onTeamDrivesChanged();
+    }
+  };
+
+  return (
+    <div className="grid xl:grid-cols-2 gap-6 items-start">
+      <section className="space-y-4 min-w-0">
+        <h2 className="text-base font-semibold text-ink">Internal Groups</h2>
+        <form onSubmit={createGroup} className="flex flex-wrap gap-2">
+          <input
+            required
+            aria-label="Group name"
+            placeholder="Group name"
+            value={group.name}
+            onChange={(e) => setGroup({ ...group, name: e.target.value })}
+            className="input flex-1 !w-auto min-w-[140px]"
+          />
+          <input
+            aria-label="Group description"
+            placeholder="Description (optional)"
+            value={group.description}
+            onChange={(e) => setGroup({ ...group, description: e.target.value })}
+            className="input flex-1 !w-auto min-w-[140px]"
+          />
+          <button type="submit" className="btn-primary !h-[38px]">
+            <Plus className="w-4 h-4" />
+            Add Group
+          </button>
+        </form>
+        {data.groups.length === 0 && <p className="text-sm text-ink-mute">No groups yet.</p>}
+        {data.groups.map((g) => {
+          const members = new Set(g.members.map((m) => m.user_id));
           return (
-            <button
-              key={t.id}
-              onClick={() => setTab(t.id as any)}
-              className={`px-3.5 py-2 rounded-xl inline-flex items-center gap-2 ${
-                tab === t.id
-                  ? 'bg-indigo-600 text-white'
-                  : 'bg-slate-900 text-slate-400 hover:text-slate-200 border border-slate-800'
-              }`}
-            >
-              <Icon className="w-3.5 h-3.5" />
-              <span>{t.label}</span>
-            </button>
+            <div key={g.id} className="card p-4">
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <h3 className="text-sm font-semibold text-ink">{g.name}</h3>
+                  {g.description && <p className="text-xs text-ink-sub">{g.description}</p>}
+                </div>
+                <button type="button" onClick={() => deleteGroup(g)} className="icon-btn-danger -mt-1 -mr-1" title="Delete group" aria-label={`Delete group ${g.name}`}>
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="mt-3 flex flex-wrap gap-x-4 gap-y-2">
+                {data.users.map((u) => (
+                  <label key={u.id} className="inline-flex items-center gap-2 text-xs text-ink-sub cursor-pointer">
+                    <input type="checkbox" className="checkbox" checked={members.has(u.id)} onChange={() => toggleMember(g, u)} />@
+                    {u.username}
+                  </label>
+                ))}
+              </div>
+            </div>
           );
         })}
-      </div>
+      </section>
 
-      {tab === 'overview' && overview && (
-        <div className="space-y-6">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            <div className="p-4 rounded-xl bg-slate-900 border border-slate-800">
-              <div className="text-xs text-slate-400">Mounted Volume Free</div>
-              <div className="font-display text-xl font-semibold text-white mt-1 tabular-nums">
-                {formatBytes(overview.storage.disk_available_bytes)}
-              </div>
-              <div className="text-[12px] text-slate-500 mt-1 tabular-nums">
-                of {formatBytes(overview.storage.disk_total_bytes)} total disk/NAS
-              </div>
-            </div>
+      <section className="space-y-4 min-w-0">
+        <h2 className="text-base font-semibold text-ink">Team Drives</h2>
+        <form onSubmit={createDrive} className="flex flex-wrap gap-2">
+          <input
+            required
+            aria-label="Drive name"
+            placeholder="Drive name"
+            value={drive.name}
+            onChange={(e) => setDrive({ ...drive, name: e.target.value })}
+            className="input flex-1 !w-auto min-w-[140px]"
+          />
+          <input
+            aria-label="Drive description"
+            placeholder="Description (optional)"
+            value={drive.description}
+            onChange={(e) => setDrive({ ...drive, description: e.target.value })}
+            className="input flex-1 !w-auto min-w-[140px]"
+          />
+          <label className="flex items-center gap-2 text-xs text-ink-sub">
+            <input
+              type="number"
+              min={1}
+              required
+              aria-label="Quota in GiB"
+              value={drive.quota}
+              onChange={(e) => setDrive({ ...drive, quota: e.target.value })}
+              className="input !w-20"
+            />
+            GiB
+          </label>
+          <button type="submit" className="btn-primary !h-[38px]">
+            <Plus className="w-4 h-4" />
+            Create Drive
+          </button>
+        </form>
+        <DataTable
+          label="Team Drives"
+          rows={data.teamDrives}
+          rowKey={(td) => td.id}
+          empty="No Team Drives yet."
+          columns={[
+            { key: 'name', header: 'Name', minWidth: 120, cell: (td) => <span className="name-cap font-medium text-ink" title={td.name}>{td.name}</span> },
+            {
+              key: 'usage',
+              header: 'Used / Quota',
+              width: 160,
+              cell: (td) => `${formatBytes(td.used_bytes)} / ${formatBytes(td.quota_bytes)}`,
+            },
+            { key: 'members', header: 'Members', width: 100, drop: 1, cell: (td) => td.member_count },
+            {
+              key: 'action',
+              header: 'Action',
+              width: 80,
+              cell: (td) => (
+                <button type="button" onClick={() => deleteDrive(td)} className="icon-btn-danger" title="Delete Team Drive" aria-label={`Delete Team Drive ${td.name}`}>
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              ),
+            },
+          ]}
+        />
+      </section>
+    </div>
+  );
+};
 
-            <div className="p-4 rounded-xl bg-slate-900 border border-slate-800">
-              <div className="text-xs text-slate-400">Physical Deduplicated Blobs</div>
-              <div className="font-display text-xl font-semibold text-indigo-400 mt-1 tabular-nums">
-                {formatBytes(overview.storage.physical_blob_bytes)}
-              </div>
-              <div className="text-[12px] text-slate-500 mt-1 tabular-nums">
-                Logical user usage: {formatBytes(overview.storage.logical_used_bytes)}
-              </div>
-            </div>
+// --- Network policy ----------------------------------------------------------
 
-            <div className="p-4 rounded-xl bg-slate-900 border border-slate-800">
-              <div className="text-xs text-slate-400">Internal Accounts</div>
-              <div className="font-display text-xl font-semibold text-white mt-1 tabular-nums">
-                {overview.users.active} / {overview.users.total}
-              </div>
-              <div className="text-[12px] text-slate-500 mt-1 tabular-nums">
-                {overview.counts.groups} groups • {overview.counts.team_drives} Team Drives
-              </div>
-            </div>
+const splitCidrs = (raw: string) =>
+  raw
+    .split(',')
+    .map((c) => c.trim())
+    .filter(Boolean);
 
-            <div className="p-4 rounded-xl bg-slate-900 border border-slate-800">
-              <div className="text-xs text-slate-400">Active Files & Transfers</div>
-              <div className="font-display text-xl font-semibold text-emerald-400 mt-1 tabular-nums">
-                {overview.counts.active_files}
-              </div>
-              <div className="text-[12px] text-slate-500 mt-1 tabular-nums">
-                {overview.counts.active_uploads} live uploads • {overview.counts.trashed_items} in Trash
-              </div>
-            </div>
-          </div>
+function ipv4ToInt(ip: string): number | null {
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((p) => !Number.isInteger(p) || p < 0 || p > 255)) return null;
+  return parts.reduce((acc, p) => acc * 256 + p, 0);
+}
 
-          <div className="p-5 rounded-xl bg-slate-900 border border-slate-800 flex flex-wrap items-center justify-between gap-4">
-            <div>
-              <h3 className="text-sm font-semibold text-white">Storage Garbage Collector</h3>
-              <p className="text-xs text-slate-400 mt-0.5">
-                Automatically runs every 15 minutes to reap expired staging chunks, expired Trash items, and unreferenced blobs.
-              </p>
-            </div>
-            <button
-              onClick={handleRunGC}
-              className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-indigo-600 text-xs font-medium text-white transition"
-            >
-              Run Storage Cleanup Now
+/** null when either side is not IPv4; the server remains the authority. */
+function cidrContains(cidr: string, ip: string): boolean | null {
+  const [base, bitsRaw = '32'] = cidr.split('/');
+  const a = ipv4ToInt(base);
+  const b = ipv4ToInt(ip);
+  if (a === null || b === null) return null;
+  const size = 2 ** (32 - Number(bitsRaw));
+  return Math.floor(a / size) === Math.floor(b / size);
+}
+
+function cidrSize(cidr: string): string {
+  const [base, bits = '32'] = cidr.split('/');
+  return ipv4ToInt(base) === null ? 'IPv6 range' : (2 ** (32 - Number(bits))).toLocaleString();
+}
+
+const NetworkTab: React.FC<{ data: AdminData; clientIp: string; mutate: Mutate }> = ({ data, clientIp, mutate }) => {
+  const { confirm } = useFeedback();
+  const { settings, baselineCidrs } = data;
+  const cidrs = useMemo(() => splitCidrs(settings.allowed_cidrs), [settings.allowed_cidrs]);
+  const baseline = splitCidrs(baselineCidrs);
+  const suggestions = baseline.filter((c) => !cidrs.includes(c));
+  const [newCidr, setNewCidr] = useState('');
+  const [policy, setPolicy] = useState({ maxUpload: '', quota: '', trash: '', conflict: 'auto_rename' as ConflictPolicy });
+
+  useEffect(() => {
+    setPolicy({
+      maxUpload: String(Math.max(1, Math.round(settings.max_upload_size_bytes / GIB))),
+      quota: String(Math.max(1, Math.round(settings.default_user_quota_bytes / GIB))),
+      trash: String(settings.trash_retention_days),
+      conflict: settings.default_conflict_policy,
+    });
+  }, [settings]);
+
+  const save = (success: string, patch: Partial<RuntimeSettings>) =>
+    mutate(success, () =>
+      apiFetch('/api/v1/admin/settings', { method: 'PUT', body: JSON.stringify({ ...settings, ...patch }) })
+    );
+
+  const add = async (cidr: string) => {
+    if (await save(`${cidr} is now allowed`, { allowed_cidrs: [...cidrs, cidr].join(',') })) setNewCidr('');
+  };
+
+  const remove = async (cidr: string) => {
+    const ok = await confirm({
+      title: 'Remove this subnet?',
+      body: (
+        <>
+          Everyone connecting from <code className="text-xs text-ink">{cidr}</code> is blocked immediately, including open
+          sessions and running transfers, unless another allowed range covers them.
+        </>
+      ),
+      confirmLabel: 'Remove Subnet',
+      danger: true,
+    });
+    if (ok) await save(`${cidr} removed`, { allowed_cidrs: cidrs.filter((c) => c !== cidr).join(',') });
+  };
+
+  return (
+    <div className="space-y-6">
+      <section>
+        <p className="mb-4 max-w-3xl text-sm text-ink-sub">
+          Only these ranges can reach HERMES. They must sit inside the limit set when the server was deployed:{' '}
+          <code className="text-xs text-ink">{baseline.join(', ')}</code>. To widen that limit, change{' '}
+          <code className="text-xs text-ink">ALLOWED_CIDRS</code> and redeploy.
+        </p>
+        <form
+          className="mb-4 flex flex-wrap items-center gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void add(newCidr.trim());
+          }}
+        >
+          <input
+            required
+            aria-label="CIDR range"
+            value={newCidr}
+            onChange={(e) => setNewCidr(e.target.value)}
+            placeholder="172.16.1.0/24"
+            spellCheck={false}
+            className="input !w-[220px] font-mono"
+          />
+          <button type="submit" className="btn-primary !h-[38px]">
+            <Plus className="w-4 h-4" />
+            Allow Subnet
+          </button>
+          {suggestions.map((c) => (
+            <button key={c} type="button" onClick={() => add(c)} className="btn-secondary btn-sm font-mono">
+              <Plus className="w-3 h-3" />
+              {c}
             </button>
+          ))}
+        </form>
+        <DataTable
+          label="Allowed subnets"
+          rows={cidrs}
+          rowKey={(c) => c}
+          columns={[
+            { key: 'cidr', header: 'CIDR Range', minWidth: 180, cell: (c) => <code className="text-sm text-ink">{c}</code> },
+            { key: 'size', header: 'Addresses', width: 160, drop: 1, cell: (c) => cidrSize(c) },
+            {
+              key: 'status',
+              header: 'Status',
+              width: 240,
+              drop: 2,
+              cell: (c) => (
+                <>
+                  <Pill tone="ok">Active</Pill>
+                  {cidrContains(c, clientIp) && <Pill tone="brand">You are here</Pill>}
+                </>
+              ),
+            },
+            {
+              key: 'actions',
+              header: 'Actions',
+              width: 120,
+              cell: (c) => (
+                <button
+                  type="button"
+                  disabled={cidrs.length === 1}
+                  title={cidrs.length === 1 ? 'At least one subnet must stay allowed' : undefined}
+                  onClick={() => remove(c)}
+                  className="btn btn-sm text-danger hover:bg-danger/[0.12]"
+                >
+                  Remove
+                </button>
+              ),
+            },
+          ]}
+        />
+      </section>
+
+      <form
+        className="card p-5"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void save('Storage policy saved', {
+            max_upload_size_bytes: Number(policy.maxUpload) * GIB,
+            default_user_quota_bytes: Number(policy.quota) * GIB,
+            trash_retention_days: Number(policy.trash),
+            default_conflict_policy: policy.conflict,
+          });
+        }}
+      >
+        <h2 className="mb-4 text-base font-semibold text-ink">Storage Policy</h2>
+        <div className="grid sm:grid-cols-2 xl:grid-cols-4 gap-4">
+          <label className="block">
+            <span className="field-label">Largest single file (GiB)</span>
+            <input type="number" min={1} required value={policy.maxUpload} onChange={(e) => setPolicy({ ...policy, maxUpload: e.target.value })} className="input" />
+          </label>
+          <label className="block">
+            <span className="field-label">Quota for new users (GiB)</span>
+            <input type="number" min={1} required value={policy.quota} onChange={(e) => setPolicy({ ...policy, quota: e.target.value })} className="input" />
+          </label>
+          <label className="block">
+            <span className="field-label">Keep Trash for (days)</span>
+            <input type="number" min={1} max={3650} required value={policy.trash} onChange={(e) => setPolicy({ ...policy, trash: e.target.value })} className="input" />
+          </label>
+          <div>
+            <span className="field-label">Duplicate filenames</span>
+            <CustomSelect
+              value={policy.conflict}
+              onChange={(v) => setPolicy({ ...policy, conflict: v as ConflictPolicy })}
+              ariaLabel="Duplicate filenames"
+              minMenuWidth={260}
+              options={[
+                { value: 'auto_rename', label: 'Auto-Rename', description: 'Keeps both, adds (1), (2)…' },
+                { value: 'overwrite', label: 'New Version', description: 'Replaces, keeps the old one in history' },
+                { value: 'reject', label: 'Skip', description: 'Leaves the existing file untouched' },
+              ]}
+            />
           </div>
         </div>
-      )}
-
-      {tab === 'users' && (
-        <div className="space-y-6">
-          <form
-            onSubmit={handleCreateUser}
-            className="p-5 rounded-xl bg-slate-900 border border-slate-800 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end text-xs"
-          >
-            <div>
-              <label className="block text-slate-400 mb-1">Username</label>
-              <input
-                required
-                value={uUsername}
-                onChange={(e) => setUUsername(e.target.value)}
-                placeholder="alice"
-                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800"
-              />
-            </div>
-            <div>
-              <label className="block text-slate-400 mb-1">Email</label>
-              <input
-                type="email"
-                required
-                value={uEmail}
-                onChange={(e) => setUEmail(e.target.value)}
-                placeholder="alice@internal.lan"
-                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800"
-              />
-            </div>
-            <div>
-              <label className="block text-slate-400 mb-1">Display Name</label>
-              <input
-                value={uDisplay}
-                onChange={(e) => setUDisplay(e.target.value)}
-                placeholder="Alice Sharma"
-                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800"
-              />
-            </div>
-            <div>
-              <label className="block text-slate-400 mb-1">Temp Password</label>
-              <PasswordInput
-                required
-                minLength={8}
-                value={uTempPw}
-                onChange={(e) => setUTempPw(e.target.value)}
-                placeholder="Min 8 chars"
-                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800"
-              />
-            </div>
-            <div className="flex gap-2">
-              <div className="w-1/2">
-                <label className="block text-slate-400 mb-1">Quota (GiB)</label>
-                <input
-                  type="number"
-                  min={1}
-                  value={uQuotaGB}
-                  onChange={(e) => setUQuotaGB(e.target.value)}
-                  className="w-full px-2.5 py-2 rounded-lg bg-slate-950 border border-slate-800"
-                />
-              </div>
-              <div className="w-1/2">
-                <label className="block text-slate-400 mb-1">Role</label>
-                <CustomSelect
-                  value={uRole}
-                  onChange={(val) => setURole(val as any)}
-                  buttonClassName="rounded-lg px-2.5"
-                  minMenuWidth={200}
-                  options={[
-                    {
-                      value: 'member',
-                      label: 'Member',
-                      description: 'Standard internal drive user',
-                    },
-                    {
-                      value: 'admin',
-                      label: 'Admin',
-                      description: 'Full user, security & quota control',
-                    },
-                  ]}
-                />
-              </div>
-            </div>
-            <button
-              type="submit"
-              className="py-2 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium inline-flex items-center justify-center gap-1.5"
-            >
-              <UserPlus className="w-3.5 h-3.5" />
-              <span>Create User</span>
-            </button>
-          </form>
-
-          <div className="rounded-xl border border-slate-800 bg-slate-900 overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="bg-slate-950/70 text-slate-400 border-b border-slate-800">
-                <tr>
-                  <th className="px-4 py-3">User</th>
-                  <th className="px-4 py-3">Role</th>
-                  <th className="px-4 py-3">Quota Usage</th>
-                  <th className="px-4 py-3">Last Login</th>
-                  <th className="px-4 py-3">Status</th>
-                  <th className="px-4 py-3 text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/70">
-                {users.map((u) => (
-                  <tr key={u.id}>
-                    <td className="px-4 py-3">
-                      <div className="font-medium text-white">{u.display_name}</div>
-                      <div className="text-[12px] text-slate-500">
-                        @{u.username} • {u.email}
-                      </div>
-                    </td>
-                    <td className="px-4 py-3 capitalize text-slate-300">{u.role}</td>
-                    <td className="px-4 py-3">
-                      <button
-                        onClick={() => handleUpdateUserQuota(u)}
-                        className="text-indigo-300 hover:underline"
-                        title="Click to edit storage quota"
-                      >
-                        {formatBytes(u.used_bytes)} / {formatBytes(u.quota_bytes)}
-                      </button>
-                    </td>
-                    <td className="px-4 py-3 text-slate-400">
-                      {u.last_login_at ? `${formatDateTime(u.last_login_at)} (${u.last_login_ip || ''})` : 'Never'}
-                    </td>
-                    <td className="px-4 py-3">
-                      {u.is_active ? (
-                        <span className="px-2 py-0.5 rounded bg-emerald-950 text-emerald-300">Active</span>
-                      ) : (
-                        <span className="px-2 py-0.5 rounded bg-rose-950 text-rose-300">Disabled</span>
-                      )}
-                    </td>
-                    <td className="px-4 py-3 text-right space-x-1.5">
-                      <button
-                        onClick={() => {
-                          setResetTargetUser(u);
-                          setResetTempPw('');
-                        }}
-                        className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 inline-flex items-center gap-1"
-                      >
-                        <KeyRound className="w-3 h-3" />
-                        <span>Reset PW</span>
-                      </button>
-                      <button
-                        onClick={() => handleToggleUserActive(u)}
-                        className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300"
-                      >
-                        {u.is_active ? 'Disable' : 'Enable'}
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+        <div className="mt-5 flex justify-end">
+          <button type="submit" className="btn-primary">
+            Save Storage Policy
+          </button>
         </div>
-      )}
-
-      {tab === 'groups' && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          {/* Groups Panel */}
-          <div className="space-y-4">
-            <h3 className="text-sm font-semibold text-white">Internal Groups</h3>
-            <form onSubmit={handleCreateGroup} className="p-4 rounded-xl bg-slate-900 border border-slate-800 flex gap-2 text-xs">
-              <input
-                required
-                value={gName}
-                onChange={(e) => setGName(e.target.value)}
-                placeholder="Group name (e.g. RedTeam)"
-                className="flex-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-800"
-              />
-              <input
-                value={gDesc}
-                onChange={(e) => setGDesc(e.target.value)}
-                placeholder="Description"
-                className="flex-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-800"
-              />
-              <button type="submit" className="px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium">
-                Add
-              </button>
-            </form>
-
-            <div className="space-y-3">
-              {groups.map((g) => {
-                const memberSet = new Set(g.members.map((m) => m.user_id));
-                return (
-                  <div key={g.id} className="p-4 rounded-xl bg-slate-900 border border-slate-800 space-y-2.5 text-xs">
-                    <div className="flex items-center justify-between">
-                      <div>
-                        <div className="font-semibold text-white">{g.name}</div>
-                        <div className="text-slate-500">{g.description || 'No description'}</div>
-                      </div>
-                      <button
-                        onClick={async () => {
-                          await apiFetch(`/api/v1/admin/groups/${g.id}`, { method: 'DELETE' });
-                          await loadAll();
-                        }}
-                        className="p-1.5 rounded hover:bg-rose-950/60 text-slate-400 hover:text-rose-400"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                    <div className="flex flex-wrap gap-1.5 pt-1">
-                      {users.map((u) => {
-                        const active = memberSet.has(u.id);
-                        return (
-                          <button
-                            key={u.id}
-                            onClick={() => handleToggleGroupMember(g, u.id)}
-                            className={`px-2.5 py-1 rounded-full border text-[12px] transition ${
-                              active
-                                ? 'bg-indigo-600/30 border-indigo-500 text-indigo-200'
-                                : 'bg-slate-950 border-slate-800 text-slate-500 hover:text-slate-300'
-                            }`}
-                          >
-                            {active ? '✓ ' : '+ '}@{u.username}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Team Drives Panel */}
-          <div className="space-y-4">
-            <h3 className="text-sm font-semibold text-white">Organization Team Drives</h3>
-            <form onSubmit={handleCreateTeamDrive} className="p-4 rounded-xl bg-slate-900 border border-slate-800 flex flex-wrap gap-2 text-xs">
-              <input
-                required
-                value={tdName}
-                onChange={(e) => setTdName(e.target.value)}
-                placeholder="Drive name (e.g. Engineering Releases)"
-                className="flex-1 min-w-[160px] px-3 py-2 rounded-lg bg-slate-950 border border-slate-800"
-              />
-              <input
-                value={tdDesc}
-                onChange={(e) => setTdDesc(e.target.value)}
-                placeholder="Description"
-                className="flex-1 min-w-[140px] px-3 py-2 rounded-lg bg-slate-950 border border-slate-800"
-              />
-              <input
-                type="number"
-                min={1}
-                value={tdQuotaGB}
-                onChange={(e) => setTdQuotaGB(e.target.value)}
-                className="w-20 px-2.5 py-2 rounded-lg bg-slate-950 border border-slate-800"
-                title="Quota GiB"
-              />
-              <button type="submit" className="px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium">
-                Create
-              </button>
-            </form>
-
-            <div className="space-y-3">
-              {teamDrives.map((td) => (
-                <div key={td.id} className="p-4 rounded-xl bg-slate-900 border border-slate-800 flex items-center justify-between text-xs">
-                  <div>
-                    <div className="font-semibold text-white">{td.name}</div>
-                    <div className="text-slate-400 mt-0.5">
-                      {formatBytes(td.used_bytes)} / {formatBytes(td.quota_bytes)} • {td.member_count} member entries
-                    </div>
-                  </div>
-                  <button
-                    onClick={async () => {
-                      if (!window.confirm(`Permanently delete Team Drive "${td.name}" and all files inside it?`)) return;
-                      await apiFetch(`/api/v1/team-drives/${td.id}`, { method: 'DELETE' });
-                      onTeamDrivesChanged();
-                      await loadAll();
-                    }}
-                    className="p-1.5 rounded hover:bg-rose-950/60 text-slate-400 hover:text-rose-400"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {tab === 'security' && settings && (
-        <div className="space-y-6">
-          <form onSubmit={handleSaveSettings} className="p-5 rounded-xl bg-slate-900 border border-slate-800 space-y-4 text-xs">
-            <h3 className="text-sm font-semibold text-white">Dynamic Internal Network & Storage Policy</h3>
-            <p className="text-slate-400">
-              Baseline server ceiling (<code className="text-indigo-300">{baselineCidrs}</code>) is enforced at Nginx + API startup. You may tighten allowed subnets below within that ceiling.
-            </p>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div className="md:col-span-2">
-                <label className="block text-slate-400 mb-1">Active Allowed Internal CIDRs</label>
-                <input
-                  required
-                  value={sCidrs}
-                  onChange={(e) => setSCidrs(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 font-mono"
-                />
-              </div>
-
-              <div>
-                <label className="block text-slate-400 mb-1">Max Single-File Upload Size (GiB)</label>
-                <input
-                  type="number"
-                  min={1}
-                  value={sMaxUploadGB}
-                  onChange={(e) => setSMaxUploadGB(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800"
-                />
-              </div>
-
-              <div>
-                <label className="block text-slate-400 mb-1">Default New User Quota (GiB)</label>
-                <input
-                  type="number"
-                  min={1}
-                  value={sDefaultQuotaGB}
-                  onChange={(e) => setSDefaultQuotaGB(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800"
-                />
-              </div>
-
-              <div>
-                <label className="block text-slate-400 mb-1">Trash Auto-Purge Retention (Days)</label>
-                <input
-                  type="number"
-                  min={1}
-                  value={sTrashDays}
-                  onChange={(e) => setSTrashDays(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800"
-                />
-              </div>
-
-              <div>
-                <label className="block text-slate-400 mb-1">Default Duplicate Filename Policy</label>
-                <CustomSelect
-                  value={sPolicy}
-                  onChange={(val) => setSPolicy(val as any)}
-                  buttonClassName="rounded-lg"
-                  minMenuWidth={260}
-                  options={[
-                    {
-                      value: 'auto_rename',
-                      label: 'Auto-Rename (file (1).ext)',
-                      description: 'Keeps both files automatically without overwriting',
-                    },
-                    {
-                      value: 'overwrite',
-                      label: 'Save New Version (v1, v2...)',
-                      description: 'Updates existing file and archives previous version',
-                    },
-                    {
-                      value: 'reject',
-                      label: 'Reject Duplicate',
-                      description: 'Blocks uploads when a matching filename exists',
-                    },
-                  ]}
-                />
-              </div>
-            </div>
-
-            <div className="flex justify-end">
-              <button
-                type="submit"
-                className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-medium"
-              >
-                Save Security & Storage Policy
-              </button>
-            </div>
-          </form>
-
-          {/* Audit Logs */}
-          <div className="space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <h3 className="text-sm font-semibold text-white flex items-center gap-2">
-                <ScrollText className="w-4 h-4 text-indigo-400" />
-                <span>Immutable Security & File Audit Trail</span>
-              </h3>
-              <input
-                value={auditSearch}
-                onChange={(e) => setAuditSearch(e.target.value)}
-                placeholder="Filter by username, filename, or IP..."
-                className="px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-800 text-xs w-64"
-              />
-            </div>
-
-            <div className="rounded-xl border border-slate-800 bg-slate-900 overflow-x-auto max-h-96 overflow-y-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="bg-slate-950 text-slate-400 border-b border-slate-800 sticky top-0">
-                  <tr>
-                    <th className="px-4 py-2.5">Timestamp</th>
-                    <th className="px-4 py-2.5">Actor</th>
-                    <th className="px-4 py-2.5">Client IP</th>
-                    <th className="px-4 py-2.5">Action</th>
-                    <th className="px-4 py-2.5">Target</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800/70">
-                  {auditLogs.map((al) => (
-                    <tr key={al.id}>
-                      <td className="px-4 py-2.5 text-slate-400 whitespace-nowrap">
-                        {formatDateTime(al.created_at)}
-                      </td>
-                      <td className="px-4 py-2.5 font-medium text-slate-200">
-                        {al.actor_username || '—'}
-                      </td>
-                      <td className="px-4 py-2.5 font-mono text-slate-400">{al.ip_address}</td>
-                      <td className="px-4 py-2.5">
-                        <span className="px-2 py-0.5 rounded bg-slate-800 font-mono text-[12px] text-indigo-300">
-                          {al.action}
-                        </span>
-                      </td>
-                      <td className="px-4 py-2.5 text-slate-300 truncate max-w-xs" title={al.target_name}>
-                        {al.target_name}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-      )}
-      {resetTargetUser && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
-          <form
-            onSubmit={handleResetUserPassword}
-            className="w-full max-w-sm bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-4 text-xs"
-          >
-            <div>
-              <h3 className="text-sm font-semibold text-white">
-                Reset Password — @{resetTargetUser.username}
-              </h3>
-              <p className="text-slate-400 mt-0.5">
-                User will be prompted to set a new personal password on next login.
-              </p>
-            </div>
-
-            <div>
-              <label className="block text-slate-400 mb-1">New Temporary Password (min 8 chars)</label>
-              <PasswordInput
-                required
-                autoFocus
-                minLength={8}
-                value={resetTempPw}
-                onChange={(e) => setResetTempPw(e.target.value)}
-                placeholder="Enter temporary password"
-                className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-slate-100 focus:outline-none focus:border-indigo-500"
-              />
-            </div>
-
-            <div className="flex justify-end gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => {
-                  setResetTargetUser(null);
-                  setResetTempPw('');
-                }}
-                className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-medium"
-              >
-                Reset Password
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
+      </form>
     </div>
   );
 };

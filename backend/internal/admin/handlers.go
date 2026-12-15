@@ -49,6 +49,7 @@ func (s *Service) Routes() chi.Router {
 	r.Post("/users", s.HandleCreateUser)
 	r.Patch("/users/{id}", s.HandleUpdateUser)
 	r.Post("/users/{id}/reset-password", s.HandleResetUserPassword)
+	r.Get("/users/{id}/analytics", s.HandleUserAnalytics)
 
 	r.Get("/groups", s.HandleListGroups)
 	r.Post("/groups", s.HandleCreateGroup)
@@ -800,8 +801,24 @@ func (s *Service) HandleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 
 // --- Audit Logs Viewer -------------------------------------------------------
 
+// HandleListAuditLogs filters by `action` (comma-separated; each an exact action or a prefix),
+// `user_id` (who did it), free text `q`, and a from/to time range.
 func (s *Service) HandleListAuditLogs(w http.ResponseWriter, r *http.Request) {
-	actionFilter := strings.TrimSpace(r.URL.Query().Get("action"))
+	actions := make([]string, 0)
+	for _, a := range strings.Split(r.URL.Query().Get("action"), ",") {
+		if a = strings.TrimSpace(a); a != "" {
+			actions = append(actions, a)
+		}
+	}
+	var userID *uuid.UUID
+	if raw := strings.TrimSpace(r.URL.Query().Get("user_id")); raw != "" {
+		id, err := uuid.Parse(raw)
+		if err != nil {
+			httputil.WriteError(w, http.StatusBadRequest, "INVALID_ID", "Invalid user_id")
+			return
+		}
+		userID = &id
+	}
 	searchQuery := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	if limit <= 0 || limit > 200 {
@@ -812,16 +829,35 @@ func (s *Service) HandleListAuditLogs(w http.ResponseWriter, r *http.Request) {
 		offset = 0
 	}
 
+	var bounds [2]*time.Time
+	for i, key := range []string{"from", "to"} {
+		raw := strings.TrimSpace(r.URL.Query().Get(key))
+		if raw == "" {
+			continue
+		}
+		t, err := time.Parse(time.RFC3339, raw)
+		if err != nil {
+			httputil.WriteError(w, http.StatusBadRequest, "INVALID_DATE", "from and to must be RFC 3339 timestamps")
+			return
+		}
+		bounds[i] = &t
+	}
+
 	rows, err := s.pool.Query(r.Context(), `
 		SELECT
 			id, actor_user_id, actor_username, ip_address, user_agent,
 			action, target_type, target_id, target_name, metadata_json, created_at
 		FROM audit_logs
-		WHERE ($1 = '' OR action = $1 OR action LIKE $1 || '.%')
+		WHERE (cardinality($1::text[]) = 0 OR EXISTS (
+		      SELECT 1 FROM unnest($1::text[]) f WHERE action = f OR action LIKE f || '.%'
+		  ))
 		  AND ($2 = '' OR LOWER(actor_username) LIKE '%' || $2 || '%' OR LOWER(target_name) LIKE '%' || $2 || '%' OR ip_address LIKE '%' || $2 || '%')
+		  AND ($5::timestamptz IS NULL OR created_at >= $5)
+		  AND ($6::timestamptz IS NULL OR created_at < $6)
+		  AND ($7::uuid IS NULL OR actor_user_id = $7)
 		ORDER BY id DESC
 		LIMIT $3 OFFSET $4
-	`, actionFilter, searchQuery, limit, offset)
+	`, actions, searchQuery, limit, offset, bounds[0], bounds[1], userID)
 	if err != nil {
 		httputil.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "Failed to query audit logs")
 		return

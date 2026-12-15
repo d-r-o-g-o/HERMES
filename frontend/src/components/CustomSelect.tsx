@@ -22,6 +22,7 @@ interface CustomSelectProps {
   minMenuWidth?: number;
   disabled?: boolean;
   title?: string;
+  ariaLabel?: string;
 }
 
 export const CustomSelect: React.FC<CustomSelectProps> = ({
@@ -36,6 +37,7 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
   minMenuWidth = 230,
   disabled = false,
   title,
+  ariaLabel = title,
 }) => {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -179,18 +181,19 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
         disabled={disabled}
         onClick={() => !disabled && setOpen((o) => !o)}
         onKeyDown={handleKeyDown}
-        className={`w-full px-3 py-2 rounded-xl bg-slate-950 hover:bg-slate-900/90 border text-left text-xs transition-all flex items-center justify-between gap-2 focus:outline-none ${
-          open
-            ? 'border-indigo-500 ring-2 ring-indigo-500/20 text-white'
-            : 'border-slate-800 hover:border-slate-700 text-slate-100'
-        } ${disabled ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'} ${buttonClassName}`}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        aria-label={ariaLabel}
+        className={`input !flex items-center justify-between gap-2 text-left ${open ? 'input-focus' : ''} ${
+          disabled ? 'cursor-not-allowed' : 'cursor-pointer'
+        } ${buttonClassName}`}
       >
-        <span className={`truncate ${selectedOption ? 'text-slate-100 font-medium' : 'text-slate-400'}`}>
+        <span className={`truncate ${selectedOption ? 'text-ink' : 'text-ink-mute'}`}>
           {selectedOption ? selectedOption.label : placeholder}
         </span>
         <ChevronDown
-          className={`w-3.5 h-3.5 text-slate-400 shrink-0 transition-transform duration-150 ${
-            open ? 'rotate-180 text-indigo-400' : ''
+          className={`w-3.5 h-3.5 text-ink-sub shrink-0 transition-transform duration-150 ${
+            open ? 'rotate-180' : ''
           }`}
         />
       </button>
@@ -207,12 +210,12 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
               left: coords.left,
               width: coords.width,
             }}
-            className="z-[100] rounded-xl bg-slate-900/95 backdrop-blur-xl border border-slate-700/80 shadow-2xl ring-1 ring-black/50 overflow-hidden"
+            className="z-[100] rounded-lg bg-elevated border border-line shadow-overlay overflow-hidden"
           >
             {showSearch && (
-              <div className="p-2 border-b border-slate-800 bg-slate-950/60">
+              <div className="p-2 border-b border-line">
                 <div className="relative">
-                  <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                  <Search className="w-3.5 h-3.5 text-ink-mute absolute left-2.5 top-1/2 -translate-y-1/2" />
                   <input
                     ref={searchInputRef}
                     type="text"
@@ -222,22 +225,22 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
                       setHighlightIdx(0);
                     }}
                     placeholder={searchPlaceholder}
-                    className="w-full pl-8 pr-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+                    className="input !h-8 !pl-8"
                   />
                 </div>
               </div>
             )}
 
-            <div className="max-h-64 overflow-y-auto p-1.5 space-y-1">
+            <div className="max-h-64 overflow-y-auto p-1 space-y-1" role="listbox">
               {filteredOptions.length === 0 ? (
-                <div className="px-3 py-4 text-center text-xs text-slate-500">
+                <div className="px-3 py-4 text-center text-xs text-ink-mute">
                   No matching options
                 </div>
               ) : (
                 groupedSections.map(([groupName, groupOpts]) => (
                   <div key={groupName || '__default'} className="space-y-0.5">
                     {groupName && (
-                      <div className="px-2.5 pt-1.5 pb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                      <div className="px-2.5 pt-1.5 pb-1 text-2xs font-semibold uppercase tracking-[0.06em] text-ink-mute">
                         {groupName}
                       </div>
                     )}
@@ -251,43 +254,47 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
                         <button
                           key={opt.value}
                           type="button"
+                          role="option"
+                          aria-selected={isSelected}
                           onMouseEnter={() => setHighlightIdx(currentIdx)}
                           onClick={() => {
                             onChange(opt.value);
                             setOpen(false);
                             triggerRef.current?.focus();
                           }}
-                          className={`w-full px-2.5 py-2 rounded-lg text-left text-xs transition-colors flex items-center justify-between gap-2.5 ${
+                          className={`w-full px-2.5 py-2 rounded-md text-left text-sm transition-colors flex items-center justify-between gap-2.5 ${
                             isSelected
-                              ? 'bg-indigo-600/20 text-white border border-indigo-500/30'
+                              ? isHighlighted
+                                ? 'bg-brand/25 text-ink'
+                                : 'bg-brand-tint text-ink'
                               : isHighlighted
-                              ? 'bg-slate-800/90 text-slate-100 border border-transparent'
-                              : 'text-slate-300 hover:bg-slate-800/60 border border-transparent'
+                              ? 'bg-white/[0.06] text-ink'
+                              : 'text-ink'
                           }`}
                         >
                           <div className="min-w-0 flex-1">
                             <div className="flex items-center gap-2">
                               <span
                                 className={`truncate ${
-                                  isSelected ? 'font-semibold text-indigo-200' : 'font-medium'
+                                  isSelected ? 'font-semibold' : 'font-medium'
                                 }`}
                               >
                                 {opt.label}
                               </span>
                               {opt.badge && (
-                                <span className="px-1.5 py-0.5 rounded bg-slate-800 text-[11px] text-slate-400 shrink-0">
+                                <span className="px-1.5 py-0.5 rounded bg-surface text-2xs text-ink-sub shrink-0">
                                   {opt.badge}
                                 </span>
                               )}
                             </div>
                             {opt.description && (
-                              <div className="text-[12px] text-slate-400 truncate mt-0.5">
+                              <div className="text-xs text-ink-sub mt-0.5">
                                 {opt.description}
                               </div>
                             )}
                           </div>
                           {isSelected && (
-                            <Check className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                            <Check className="w-3.5 h-3.5 text-brand-hover shrink-0" />
                           )}
                         </button>
                       );

@@ -3,7 +3,7 @@ import { ChevronDown, KeyRound, Plus, Search, Trash2, UserPlus } from 'lucide-re
 import { apiFetch, ApiError } from '../api/client';
 import type { AdminTab, Route } from '../router';
 import type { AdminGroup, AdminOverview, AdminUser, ConflictPolicy, RuntimeSettings, TeamDrive } from '../types';
-import { formatBytes, formatDateTime } from '../utils/format';
+import { formatBytes, formatDateTime, plural } from '../utils/format';
 import { AdminFiles } from './AdminFiles';
 import { AdminReports } from './AdminReports';
 import { AuditLog } from './AuditLog';
@@ -11,6 +11,7 @@ import { CustomSelect } from './CustomSelect';
 import { DataTable } from './DataTable';
 import { useFeedback } from './Feedback';
 import { PasswordInput } from './PasswordInput';
+import { StorageHealth } from './StorageHealth';
 import { UserAnalyticsPanel } from './UserAnalyticsPanel';
 import { Alert, Modal, PageHeader, Pill, ProgressBar, quotaTone, Spinner } from './ui';
 
@@ -133,6 +134,14 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
       </div>
 
       {error && <Alert className="mb-5">{error}</Alert>}
+      {data && data.overview.counts.damaged_files > 0 && tab !== 'overview' && (
+        <Alert className="mb-5">
+          {plural(data.overview.counts.damaged_files, 'stored file')} failed the integrity check.{' '}
+          <button type="button" className="underline" onClick={() => navigate({ name: 'admin', tab: 'overview' })}>
+            See File health
+          </button>
+        </Alert>
+      )}
 
       {tab === 'audit' ? (
         <AuditLog revision={revision} />
@@ -238,7 +247,7 @@ const Overview: React.FC<{ data: AdminOverview; onReload: () => Promise<void> }>
         <div className="max-w-xl">
           <h2 className="text-base font-semibold text-ink">Storage cleanup</h2>
           <p className="mt-0.5 text-sm text-ink-sub">
-            Removes abandoned uploads, Trash items past their retention period, and file data nothing refers to any more.
+            Removes abandoned uploads, Trash items past their retention period, old versions over the limit, and file data nothing refers to any more.
             Runs on its own every 15 minutes.
           </p>
         </div>
@@ -247,6 +256,7 @@ const Overview: React.FC<{ data: AdminOverview; onReload: () => Promise<void> }>
           Run Cleanup Now
         </button>
       </div>
+      <StorageHealth />
     </div>
   );
 };
@@ -931,13 +941,14 @@ const NetworkTab: React.FC<{ data: AdminData; clientIp: string; mutate: Mutate }
   const baseline = splitCidrs(baselineCidrs);
   const suggestions = baseline.filter((c) => !cidrs.includes(c));
   const [newCidr, setNewCidr] = useState('');
-  const [policy, setPolicy] = useState({ maxUpload: '', quota: '', trash: '', conflict: 'auto_rename' as ConflictPolicy });
+  const [policy, setPolicy] = useState({ maxUpload: '', quota: '', trash: '', versions: '', conflict: 'auto_rename' as ConflictPolicy });
 
   useEffect(() => {
     setPolicy({
       maxUpload: String(Math.max(1, Math.round(settings.max_upload_size_bytes / GIB))),
       quota: String(Math.max(1, Math.round(settings.default_user_quota_bytes / GIB))),
       trash: String(settings.trash_retention_days),
+      versions: String(settings.max_file_versions),
       conflict: settings.default_conflict_policy,
     });
   }, [settings]);
@@ -964,6 +975,27 @@ const NetworkTab: React.FC<{ data: AdminData; clientIp: string; mutate: Mutate }
       danger: true,
     });
     if (ok) await save(`${cidr} removed`, { allowed_cidrs: cidrs.filter((c) => c !== cidr).join(',') });
+  };
+
+  const savePolicy = async () => {
+    const versions = Number(policy.versions);
+    if (
+      versions < settings.max_file_versions &&
+      !(await confirm({
+        title: `Keep only ${plural(versions, 'old version')} per file?`,
+        body: `It is ${settings.max_file_versions} now. Older versions over the new limit are permanently deleted within 15 minutes, for every file.`,
+        confirmLabel: 'Lower the Limit',
+        danger: true,
+      }))
+    )
+      return;
+    await save('Storage policy saved', {
+      max_upload_size_bytes: Number(policy.maxUpload) * GIB,
+      default_user_quota_bytes: Number(policy.quota) * GIB,
+      trash_retention_days: Number(policy.trash),
+      max_file_versions: versions,
+      default_conflict_policy: policy.conflict,
+    });
   };
 
   return (
@@ -1044,16 +1076,11 @@ const NetworkTab: React.FC<{ data: AdminData; clientIp: string; mutate: Mutate }
         className="card p-5"
         onSubmit={(e) => {
           e.preventDefault();
-          void save('Storage policy saved', {
-            max_upload_size_bytes: Number(policy.maxUpload) * GIB,
-            default_user_quota_bytes: Number(policy.quota) * GIB,
-            trash_retention_days: Number(policy.trash),
-            default_conflict_policy: policy.conflict,
-          });
+          void savePolicy();
         }}
       >
         <h2 className="mb-4 text-base font-semibold text-ink">Storage Policy</h2>
-        <div className="grid sm:grid-cols-2 xl:grid-cols-4 gap-4">
+        <div className="grid sm:grid-cols-2 xl:grid-cols-5 gap-4">
           <label className="block">
             <span className="field-label">Largest single file (GiB)</span>
             <input type="number" min={1} required value={policy.maxUpload} onChange={(e) => setPolicy({ ...policy, maxUpload: e.target.value })} className="input" />
@@ -1065,6 +1092,10 @@ const NetworkTab: React.FC<{ data: AdminData; clientIp: string; mutate: Mutate }
           <label className="block">
             <span className="field-label">Keep Trash for (days)</span>
             <input type="number" min={1} max={3650} required value={policy.trash} onChange={(e) => setPolicy({ ...policy, trash: e.target.value })} className="input" />
+          </label>
+          <label className="block">
+            <span className="field-label">Old versions kept per file</span>
+            <input type="number" min={1} max={100} required value={policy.versions} onChange={(e) => setPolicy({ ...policy, versions: e.target.value })} className="input" />
           </label>
           <div>
             <span className="field-label">Duplicate filenames</span>

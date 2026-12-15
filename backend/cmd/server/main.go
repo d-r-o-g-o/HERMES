@@ -57,6 +57,8 @@ func main() {
 	gc.StartBackgroundLoop(ctx, 15*time.Minute)
 
 	auditor := audit.NewLogger(pool)
+	integrity := storage.NewIntegrityChecker(pool, storageEngine, auditor)
+	integrity.Start(ctx)
 	netGuard := middleware.NewNetworkGuard(cfg.AllowedCIDRs, cfg.TrustProxyLoopback, cfg.TrustedProxyCIDRs, auditor)
 	if rt, err := db.LoadRuntimeSettings(ctx, pool, cfg); err == nil && rt.AllowedCIDRs != "" {
 		if err := netGuard.UpdateDynamicCIDRs(rt.AllowedCIDRs); err != nil {
@@ -67,7 +69,7 @@ func main() {
 	resolver := access.NewResolver(pool)
 	authn := middleware.NewAuthenticator(pool)
 	authSvc := auth.NewService(pool, cfg, auditor)
-	adminSvc := admin.NewService(pool, cfg, netGuard, gc, auditor)
+	adminSvc := admin.NewService(pool, cfg, netGuard, gc, integrity, auditor)
 	vfsSvc := vfs.NewService(pool, cfg, storageEngine, gc, resolver, auditor)
 	sharesSvc := shares.NewService(pool, cfg, storageEngine, gc, resolver, vfsSvc, auditor)
 	reportsSvc := reports.NewService(pool, resolver, auditor)

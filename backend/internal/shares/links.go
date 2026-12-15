@@ -1,6 +1,7 @@
 package shares
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -621,49 +622,30 @@ func (s *Service) HandleUploadToPublicLink(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	tx, err := s.pool.Begin(r.Context())
+	// Not tied to the request: a client that disconnects now must not interrupt the commit.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), time.Minute)
+	defer cancel()
+
+	unused := true
+	defer func() {
+		if unused {
+			_ = s.engine.DeleteBlob(finalized.StorageKey)
+		}
+	}()
+
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		_ = s.engine.DeleteBlob(finalized.StorageKey)
 		httputil.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "Transaction error")
 		return
 	}
-	defer tx.Rollback(r.Context())
+	defer tx.Rollback(ctx)
 
-	// Enforce space owner's / Team Drive's quota
-	if rl.RootSpaceType == "personal" && rl.RootOwnerID != nil {
-		var quota, used int64
-		if err := tx.QueryRow(r.Context(), `SELECT quota_bytes, used_bytes FROM users WHERE id = $1 FOR UPDATE`, *rl.RootOwnerID).Scan(&quota, &used); err != nil {
-			_ = s.engine.DeleteBlob(finalized.StorageKey)
-			httputil.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "Quota check failed")
-			return
-		}
-		if quota > 0 && used+finalized.SizeBytes > quota {
-			_ = s.engine.DeleteBlob(finalized.StorageKey)
-			httputil.WriteError(w, http.StatusInsufficientStorage, "QUOTA_EXCEEDED", "Folder owner's storage quota is full")
-			return
-		}
-		_, _ = tx.Exec(r.Context(), `UPDATE users SET used_bytes = used_bytes + $2 WHERE id = $1`, *rl.RootOwnerID, finalized.SizeBytes)
-	} else if rl.RootSpaceType == "team_drive" && rl.RootTeamDriveID != nil {
-		var quota, used int64
-		if err := tx.QueryRow(r.Context(), `SELECT quota_bytes, used_bytes FROM team_drives WHERE id = $1 FOR UPDATE`, *rl.RootTeamDriveID).Scan(&quota, &used); err != nil {
-			_ = s.engine.DeleteBlob(finalized.StorageKey)
-			httputil.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "Team Drive quota check failed")
-			return
-		}
-		if quota > 0 && used+finalized.SizeBytes > quota {
-			_ = s.engine.DeleteBlob(finalized.StorageKey)
-			httputil.WriteError(w, http.StatusInsufficientStorage, "QUOTA_EXCEEDED", "Team Drive storage quota is full")
-			return
-		}
-		_, _ = tx.Exec(r.Context(), `UPDATE team_drives SET used_bytes = used_bytes + $2 WHERE id = $1`, *rl.RootTeamDriveID, finalized.SizeBytes)
+	if err := storage.LockReferences(ctx, tx); err != nil {
+		httputil.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "Failed to lock storage records")
+		return
 	}
-
-	_, err = tx.Exec(r.Context(), `
-		INSERT INTO blobs (id, storage_key, sha256_hex, size_bytes, detected_mime, ref_count)
-		VALUES ($1, $2, $3, $4, $5, 1)
-	`, finalized.BlobUUID, finalized.StorageKey, finalized.SHA256Hex, finalized.SizeBytes, finalized.DetectedMime)
+	blobID, shared, err := s.engine.RegisterBlobTx(ctx, tx, finalized)
 	if err != nil {
-		_ = s.engine.DeleteBlob(finalized.StorageKey)
 		httputil.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "Failed to register blob")
 		return
 	}
@@ -672,7 +654,7 @@ func (s *Service) HandleUploadToPublicLink(w http.ResponseWriter, r *http.Reques
 	finalName := rawFilename
 	for i := 1; i <= 200; i++ {
 		var exists bool
-		_ = tx.QueryRow(r.Context(), `
+		_ = tx.QueryRow(ctx, `
 			SELECT EXISTS(
 				SELECT 1 FROM nodes
 				WHERE is_trashed = FALSE AND parent_id = $1 AND LOWER(name) = LOWER($2)
@@ -693,7 +675,7 @@ func (s *Service) HandleUploadToPublicLink(w http.ResponseWriter, r *http.Reques
 	}
 
 	var newNodeID uuid.UUID
-	err = tx.QueryRow(r.Context(), `
+	err = tx.QueryRow(ctx, `
 		INSERT INTO nodes (
 			parent_id, owner_id, team_drive_id, space_type, node_type,
 			name, blob_id, size_bytes, mime_type, sha256_hex, version_num, created_by
@@ -701,16 +683,25 @@ func (s *Service) HandleUploadToPublicLink(w http.ResponseWriter, r *http.Reques
 		RETURNING id
 	`,
 		targetFolderID, rl.RootOwnerID, rl.RootTeamDriveID, rl.RootSpaceType, finalName,
-		finalized.BlobUUID, finalized.SizeBytes, finalized.DetectedMime, finalized.SHA256Hex, actorID,
+		blobID, finalized.SizeBytes, finalized.DetectedMime, finalized.SHA256Hex, actorID,
 	).Scan(&newNodeID)
 	if err != nil {
-		_ = s.engine.DeleteBlob(finalized.StorageKey)
 		httputil.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "Failed to create uploaded file")
 		return
 	}
 
-	if err := tx.Commit(r.Context()); err != nil {
-		_ = s.engine.DeleteBlob(finalized.StorageKey)
+	space := storage.Space{Type: rl.RootSpaceType, OwnerID: rl.RootOwnerID, TeamDriveID: rl.RootTeamDriveID}
+	if err := storage.AddUsageTx(ctx, tx, space, finalized.SizeBytes); errors.Is(err, storage.ErrQuotaExceeded) {
+		httputil.WriteError(w, http.StatusInsufficientStorage, "QUOTA_EXCEEDED", "The storage quota of this folder's drive is full")
+		return
+	} else if err != nil {
+		httputil.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "Quota check failed")
+		return
+	}
+
+	// A failed commit may still have gone through, so from here on only a redundant copy is deleted.
+	unused = shared
+	if err := tx.Commit(ctx); err != nil {
 		httputil.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "Failed to commit upload")
 		return
 	}

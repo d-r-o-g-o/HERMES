@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Download, RotateCcw, X } from 'lucide-react';
+import { Download, RotateCcw, Trash2, X } from 'lucide-react';
 import { apiFetch, ApiError } from '../api/client';
 import { useNodeDetails } from '../hooks/useNodeDetails';
 import { formatBytes, formatDateTime, permissionRank } from '../utils/format';
@@ -9,13 +9,14 @@ import { Alert, CopyButton, Pill, Spinner, useOverlay } from './ui';
 export const VersionHistoryDrawer: React.FC<{
   nodeId: string;
   revision: number;
+  keepVersions: number;
   onClose: () => void;
   onChanged: () => void;
-}> = ({ nodeId, revision, onClose, onChanged }) => {
+}> = ({ nodeId, revision, keepVersions, onClose, onChanged }) => {
   const ref = useOverlay(onClose);
   const { details, error } = useNodeDetails(nodeId, revision);
   const { confirm, toast } = useFeedback();
-  const [restoring, setRestoring] = useState(0);
+  const [busyVersion, setBusyVersion] = useState(0);
   const node = details?.node;
   const canEdit = permissionRank(node?.effective_permission) >= 3;
 
@@ -54,7 +55,7 @@ export const VersionHistoryDrawer: React.FC<{
       }))
     )
       return;
-    setRestoring(version);
+    setBusyVersion(version);
     try {
       await apiFetch(`/api/v1/files/${nodeId}/versions/${version}/restore`, { method: 'POST' });
       toast(`Restored v${version}`);
@@ -62,7 +63,27 @@ export const VersionHistoryDrawer: React.FC<{
     } catch (err) {
       toast(err instanceof ApiError ? err.message : 'Failed to restore version');
     } finally {
-      setRestoring(0);
+      setBusyVersion(0);
+    }
+  };
+
+  const remove = async (version: number, size: number) => {
+    const ok = await confirm({
+      title: `Delete v${version}?`,
+      body: `This old version is permanently deleted and ${formatBytes(size)} of storage quota is freed. The current version is not affected.`,
+      confirmLabel: 'Delete Version',
+      danger: true,
+    });
+    if (!ok) return;
+    setBusyVersion(version);
+    try {
+      await apiFetch(`/api/v1/files/${nodeId}/versions/${version}`, { method: 'DELETE' });
+      toast(`Deleted v${version}`);
+      onChanged();
+    } catch (err) {
+      toast(err instanceof ApiError ? err.message : 'Failed to delete version');
+    } finally {
+      setBusyVersion(0);
     }
   };
 
@@ -117,10 +138,22 @@ export const VersionHistoryDrawer: React.FC<{
                     Download Version
                   </a>
                   {!v.current && canEdit && (
-                    <button type="button" disabled={restoring > 0} onClick={() => restore(v.version)} className="btn-secondary btn-sm">
-                      {restoring === v.version ? <Spinner className="w-3.5 h-3.5" /> : <RotateCcw className="w-3.5 h-3.5" />}
-                      Restore as Latest
-                    </button>
+                    <>
+                      <button type="button" disabled={busyVersion > 0} onClick={() => restore(v.version)} className="btn-secondary btn-sm">
+                        {busyVersion === v.version ? <Spinner className="w-3.5 h-3.5" /> : <RotateCcw className="w-3.5 h-3.5" />}
+                        Restore as Latest
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busyVersion > 0}
+                        onClick={() => remove(v.version, v.size)}
+                        className="icon-btn-danger ml-auto"
+                        title={`Delete v${v.version}`}
+                        aria-label={`Delete v${v.version}`}
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </>
                   )}
                 </div>
               </li>
@@ -130,6 +163,10 @@ export const VersionHistoryDrawer: React.FC<{
                 No earlier versions. Upload the same filename with “Duplicates: New Version” to create one.
               </li>
             )}
+            <li className="p-4 text-xs text-ink-mute">
+              HERMES keeps the latest {keepVersions === 1 ? 'old version' : `${keepVersions} old versions`} of each file. They
+              count towards storage quota.
+            </li>
           </ol>
         )}
       </div>

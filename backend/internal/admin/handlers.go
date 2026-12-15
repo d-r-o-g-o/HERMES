@@ -27,15 +27,19 @@ type Service struct {
 	netGuard *middleware.NetworkGuard
 	gc       *storage.GarbageCollector
 	auditor  *audit.Logger
+
+	integrity *storage.IntegrityChecker
 }
 
-func NewService(pool *pgxpool.Pool, cfg *config.Config, netGuard *middleware.NetworkGuard, gc *storage.GarbageCollector, auditor *audit.Logger) *Service {
+func NewService(pool *pgxpool.Pool, cfg *config.Config, netGuard *middleware.NetworkGuard, gc *storage.GarbageCollector, integrity *storage.IntegrityChecker, auditor *audit.Logger) *Service {
 	return &Service{
 		pool:     pool,
 		cfg:      cfg,
 		netGuard: netGuard,
 		gc:       gc,
 		auditor:  auditor,
+
+		integrity: integrity,
 	}
 }
 
@@ -63,6 +67,8 @@ func (s *Service) Routes() chi.Router {
 
 	r.Get("/audit-logs", s.HandleListAuditLogs)
 	r.Post("/maintenance/gc", s.HandleRunGC)
+	r.Get("/integrity", s.HandleIntegrity)
+	r.Post("/integrity/check", s.HandleCheckIntegrity)
 
 	return r
 }
@@ -89,6 +95,7 @@ func (s *Service) HandleRunGC(w http.ResponseWriter, r *http.Request) {
 		Metadata: map[string]any{
 			"expired_uploads": stats.ExpiredUploadsCleaned,
 			"purged_trash":    stats.ExpiredTrashPurged,
+			"pruned_versions": stats.FilesPruned,
 			"deleted_blobs":   stats.OrphanBlobsDeleted,
 			"bytes_reclaimed": stats.BytesReclaimed,
 		},
@@ -110,6 +117,7 @@ func (s *Service) HandleOverview(w http.ResponseWriter, r *http.Request) {
 		logicalUsedBytes int64
 		physicalBytes    int64
 		activeUploads    int
+		damagedFiles     int
 	)
 
 	_ = s.pool.QueryRow(ctx, `
@@ -131,6 +139,8 @@ func (s *Service) HandleOverview(w http.ResponseWriter, r *http.Request) {
 	`).Scan(&totalFiles, &totalTrashed)
 	_ = s.pool.QueryRow(ctx, `SELECT COALESCE(SUM(size_bytes), 0) FROM blobs WHERE ref_count > 0`).Scan(&physicalBytes)
 	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM upload_sessions WHERE status = 'uploading'`).Scan(&activeUploads)
+
+	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM blobs WHERE damage <> '' AND ref_count > 0`).Scan(&damagedFiles)
 
 	// Query underlying mounted disk/NAS capacity via statfs
 	var diskTotal, diskFree, diskAvail uint64
@@ -154,6 +164,7 @@ func (s *Service) HandleOverview(w http.ResponseWriter, r *http.Request) {
 			"active_files":   totalFiles,
 			"trashed_items":  totalTrashed,
 			"active_uploads": activeUploads,
+			"damaged_files":  damagedFiles,
 		},
 		"storage": map[string]any{
 			"disk_total_bytes":     diskTotal,
@@ -774,6 +785,21 @@ func (s *Service) HandleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.MaxFileVersions == 0 {
+		// Left out, for example by a script written before this setting existed. Keep the current
+		// limit: falling back to a lower one would delete versions.
+		current, err := db.LoadRuntimeSettings(r.Context(), s.pool, s.cfg)
+		if err != nil {
+			httputil.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "Failed to load current settings")
+			return
+		}
+		req.MaxFileVersions = current.MaxFileVersions
+	}
+	if req.MaxFileVersions < 1 || req.MaxFileVersions > 100 {
+		httputil.WriteError(w, http.StatusBadRequest, "INVALID_VERSION_LIMIT", "Old versions kept per file must be between 1 and 100")
+		return
+	}
+
 	// Ensure caller isn't locking out their own active IP!
 	callerIP := middleware.ClientIP(r.Context())
 	prefixes, err := config.ParseCIDRList(req.AllowedCIDRs)
@@ -821,6 +847,7 @@ func (s *Service) HandleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 			"allowed_cidrs":         req.AllowedCIDRs,
 			"max_upload_size_bytes": req.MaxUploadSizeBytes,
 			"trash_retention_days":  req.TrashRetentionDays,
+			"max_file_versions":     req.MaxFileVersions,
 		},
 	})
 

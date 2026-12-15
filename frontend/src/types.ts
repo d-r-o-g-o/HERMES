@@ -29,6 +29,7 @@ export interface ServerCapabilities {
   max_upload_size_bytes: number;
   default_conflict_policy: ConflictPolicy;
   trash_retention_days: number;
+  max_file_versions: number;
 }
 
 export interface MeResponse {
@@ -155,6 +156,26 @@ export interface SessionEntry {
   is_current: boolean;
 }
 
+export interface FileHealth {
+  total: number;
+  pending: number;
+  last_checked_at: string | null;
+  damaged: Array<{
+    id: string;
+    problem: 'missing' | 'wrong_size' | 'changed' | 'unreadable';
+    damaged_at: string;
+    size_bytes: number;
+    used_by: Array<{
+      node_id: string;
+      name: string;
+      version: number;
+      is_current: boolean;
+      is_trashed: boolean;
+      owner_name: string;
+    }>;
+  }>;
+}
+
 export interface AdminOverview {
   users: { total: number; active: number };
   counts: {
@@ -163,6 +184,7 @@ export interface AdminOverview {
     active_files: number;
     trashed_items: number;
     active_uploads: number;
+    damaged_files: number;
   };
   storage: {
     disk_total_bytes: number;
@@ -294,6 +316,7 @@ export interface RuntimeSettings {
   max_upload_size_bytes: number;
   default_user_quota_bytes: number;
   trash_retention_days: number;
+  max_file_versions: number;
   default_conflict_policy: ConflictPolicy;
 }
 

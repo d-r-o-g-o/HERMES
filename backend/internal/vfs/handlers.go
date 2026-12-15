@@ -17,9 +17,11 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"hermes/backend/internal/access"
 	"hermes/backend/internal/audit"
+	"hermes/backend/internal/db"
 	"hermes/backend/internal/httputil"
 	"hermes/backend/internal/middleware"
 	"hermes/backend/internal/storage"
@@ -54,6 +56,7 @@ func (s *Service) FileRoutes() chi.Router {
 	r.Get("/{id}/download", s.HandleDownloadFile)
 	r.Get("/{id}/preview", s.HandlePreviewFile)
 	r.Post("/{id}/versions/{version}/restore", s.HandleRestoreFileVersion)
+	r.Delete("/{id}/versions/{version}", s.HandleDeleteFileVersion)
 	return r
 }
 
@@ -695,6 +698,10 @@ func (s *Service) HandleCopyFile(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback(r.Context())
 
+	if err := storage.LockReferences(r.Context(), tx); err != nil {
+		httputil.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "Failed to lock storage records")
+		return
+	}
 	if _, err := tx.Exec(r.Context(), `UPDATE blobs SET ref_count = ref_count + 1 WHERE id = $1`, *srcNode.BlobID); err != nil {
 		httputil.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "Failed to reference blob")
 		return
@@ -1139,6 +1146,21 @@ func (s *Service) HandleRestoreFileVersion(w http.ResponseWriter, r *http.Reques
 	}
 	defer tx.Rollback(r.Context())
 
+	if err := storage.LockReferences(r.Context(), tx); err != nil {
+		httputil.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "Failed to lock storage records")
+		return
+	}
+
+	// Read the file again under a lock: it may have changed since the permission check.
+	err = tx.QueryRow(r.Context(), `
+		SELECT version_num, blob_id, size_bytes, sha256_hex
+		FROM nodes WHERE id = $1 AND is_trashed = FALSE FOR UPDATE
+	`, fileID).Scan(&node.VersionNum, &node.BlobID, &node.SizeBytes, &node.SHA256Hex)
+	if err != nil {
+		httputil.WriteError(w, http.StatusNotFound, "NOT_FOUND", "Active file not found")
+		return
+	}
+
 	var histBlobID uuid.UUID
 	var histSize int64
 	var histSHA string
@@ -1158,7 +1180,6 @@ func (s *Service) HandleRestoreFileVersion(w http.ResponseWriter, r *http.Reques
 	_, err = tx.Exec(r.Context(), `
 		INSERT INTO node_versions (node_id, version_num, blob_id, size_bytes, sha256_hex, created_by)
 		VALUES ($1, $2, $3, $4, $5, $6)
-		ON CONFLICT (node_id, version_num) DO NOTHING
 	`, fileID, node.VersionNum, *node.BlobID, node.SizeBytes, node.SHA256Hex, p.UserID)
 	if err != nil {
 		httputil.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "Failed to archive current version")
@@ -1181,13 +1202,21 @@ func (s *Service) HandleRestoreFileVersion(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	delta := histSize - node.SizeBytes
-	if delta != 0 {
-		if node.SpaceType == "personal" && node.OwnerID != nil {
-			_, _ = tx.Exec(r.Context(), `UPDATE users SET used_bytes = GREATEST(0, used_bytes + $2) WHERE id = $1`, *node.OwnerID, delta)
-		} else if node.SpaceType == "team_drive" && node.TeamDriveID != nil {
-			_, _ = tx.Exec(r.Context(), `UPDATE team_drives SET used_bytes = GREATEST(0, used_bytes + $2) WHERE id = $1`, *node.TeamDriveID, delta)
+	added := histSize
+	if settings, err := db.LoadRuntimeSettings(r.Context(), s.pool, s.cfg); err == nil {
+		freed, err := storage.PruneVersionsTx(r.Context(), tx, fileID, settings.MaxFileVersions)
+		if err != nil {
+			httputil.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "Failed to remove old file versions")
+			return
 		}
+		added -= freed
+	}
+	if err := storage.AddUsageTx(r.Context(), tx, spaceOf(node), added); errors.Is(err, storage.ErrQuotaExceeded) {
+		httputil.WriteError(w, http.StatusInsufficientStorage, "QUOTA_EXCEEDED", "Not enough storage quota left: the current version is kept as an old version")
+		return
+	} else if err != nil {
+		httputil.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "Failed to update storage quota")
+		return
 	}
 
 	if err := tx.Commit(r.Context()); err != nil {
@@ -1209,6 +1238,76 @@ func (s *Service) HandleRestoreFileVersion(w http.ResponseWriter, r *http.Reques
 
 	updated, _, _ := s.resolver.ResolveNode(r.Context(), p.UserID, p.Role == "admin", fileID)
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{"file": updated})
+}
+
+func spaceOf(node *access.NodeInfo) storage.Space {
+	return storage.Space{Type: node.SpaceType, OwnerID: node.OwnerID, TeamDriveID: node.TeamDriveID}
+}
+
+// HandleDeleteFileVersion permanently deletes one old version, to free the quota it uses.
+func (s *Service) HandleDeleteFileVersion(w http.ResponseWriter, r *http.Request) {
+	p, _ := middleware.CurrentPrincipal(r.Context())
+	fileID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httputil.WriteError(w, http.StatusBadRequest, "INVALID_ID", "Invalid file ID")
+		return
+	}
+	version, err := strconv.Atoi(chi.URLParam(r, "version"))
+	if err != nil || version < 1 {
+		httputil.WriteError(w, http.StatusBadRequest, "INVALID_VERSION", "Invalid version number")
+		return
+	}
+	node, _, err := s.resolver.ResolveNode(r.Context(), p.UserID, p.Role == "admin", fileID)
+	if err != nil || node.NodeType != "file" || node.IsTrashed {
+		httputil.WriteError(w, http.StatusNotFound, "NOT_FOUND", "Active file not found")
+		return
+	}
+	if !access.AtLeast(node.EffectivePermission, access.LevelEditor) {
+		httputil.WriteError(w, http.StatusForbidden, "ACCESS_DENIED", "Editor permission is required to delete versions")
+		return
+	}
+
+	var freed int64
+	err = pgx.BeginFunc(r.Context(), s.pool, func(tx pgx.Tx) error {
+		if err := storage.LockReferences(r.Context(), tx); err != nil {
+			return err
+		}
+		var exists bool
+		if err := tx.QueryRow(r.Context(), `SELECT TRUE FROM nodes WHERE id = $1 FOR UPDATE`, fileID).Scan(&exists); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(r.Context(), `
+			SELECT TRUE FROM node_versions WHERE node_id = $1 AND version_num = $2
+		`, fileID, version).Scan(&exists); err != nil {
+			return err
+		}
+		var err error
+		if freed, err = storage.DeleteVersionTx(r.Context(), tx, fileID, version); err != nil {
+			return err
+		}
+		return storage.AddUsageTx(r.Context(), tx, spaceOf(node), -freed)
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		httputil.WriteError(w, http.StatusNotFound, "VERSION_NOT_FOUND", "Historical version not found")
+		return
+	}
+	if err != nil {
+		httputil.WriteError(w, http.StatusInternalServerError, "DB_ERROR", "Failed to delete version")
+		return
+	}
+
+	s.auditor.Record(r.Context(), audit.Event{
+		ActorUserID:   &p.UserID,
+		ActorUsername: p.Username,
+		IPAddress:     middleware.ClientIP(r.Context()),
+		UserAgent:     r.UserAgent(),
+		Action:        "file.version_deleted",
+		TargetType:    "file",
+		TargetID:      fileID.String(),
+		TargetName:    node.Name,
+		Metadata:      map[string]any{"version": version, "size_bytes": freed},
+	})
+	httputil.WriteJSON(w, http.StatusOK, map[string]any{"status": "deleted"})
 }
 
 // --- Trash, Restore & Permanent Deletion -------------------------------------

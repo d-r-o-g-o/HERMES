@@ -567,7 +567,6 @@ func (s *Service) HandleCompleteUpload(w http.ResponseWriter, r *http.Request) {
 		r.Context(), p, finalized, spaceType, ownerID, teamDriveID, parentID, filename, conflictPolicy, &sessionID,
 	)
 	if code != "" {
-		_ = s.engine.DeleteBlob(finalized.StorageKey)
 		httputil.WriteError(w, httpStatus, code, msg)
 		return
 	}
@@ -689,7 +688,6 @@ func (s *Service) HandleDirectUpload(w http.ResponseWriter, r *http.Request) {
 		r.Context(), p, finalized, spaceType, ownerID, resolvedTD, resolvedParent, cleanName, policy, nil,
 	)
 	if code != "" {
-		_ = s.engine.DeleteBlob(finalized.StorageKey)
 		httputil.WriteError(w, httpStatus, code, msg)
 		return
 	}
@@ -712,6 +710,8 @@ func (s *Service) HandleDirectUpload(w http.ResponseWriter, r *http.Request) {
 	httputil.WriteJSON(w, http.StatusCreated, map[string]any{"file": node})
 }
 
+// commitFinalizedBlobToVFS files an uploaded blob under its name. It owns the uploaded file from
+// here on, and deletes it when it ends up unused.
 func (s *Service) commitFinalizedBlobToVFS(
 	ctx context.Context,
 	actor *middleware.Principal,
@@ -724,39 +724,31 @@ func (s *Service) commitFinalizedBlobToVFS(
 	conflictPolicy string,
 	sessionID *uuid.UUID,
 ) (*access.NodeInfo, string, string, int) {
+	// Not tied to the request: a client that disconnects now must not interrupt the commit.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+	defer cancel()
+
+	unused := true
+	defer func() {
+		if unused {
+			_ = s.engine.DeleteBlob(fb.StorageKey)
+		}
+	}()
+
+	settings, settingsErr := db.LoadRuntimeSettings(ctx, s.pool, s.cfg)
+
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, "DB_ERROR", "Failed to start database transaction", http.StatusInternalServerError
 	}
 	defer tx.Rollback(ctx)
 
-	// Content-addressed physical blob deduplication: if an active blob with the exact same
-	// SHA-256 and byte length exists, increment its ref_count and discard the duplicate file!
-	var blobID uuid.UUID
-	var deduplicated bool
-	err = tx.QueryRow(ctx, `
-		UPDATE blobs
-		SET ref_count = ref_count + 1
-		WHERE id = (
-			SELECT id FROM blobs
-			WHERE sha256_hex = $1 AND size_bytes = $2 AND ref_count > 0
-			LIMIT 1
-			FOR UPDATE
-		)
-		RETURNING id
-	`, fb.SHA256Hex, fb.SizeBytes).Scan(&blobID)
+	if err := storage.LockReferences(ctx, tx); err != nil {
+		return nil, "DB_ERROR", "Failed to lock storage records", http.StatusInternalServerError
+	}
+	blobID, shared, err := s.engine.RegisterBlobTx(ctx, tx, fb)
 	if err != nil {
-		// Insert fresh blob row
-		blobID = fb.BlobUUID
-		_, err = tx.Exec(ctx, `
-			INSERT INTO blobs (id, storage_key, sha256_hex, size_bytes, detected_mime, ref_count)
-			VALUES ($1, $2, $3, $4, $5, 1)
-		`, blobID, fb.StorageKey, fb.SHA256Hex, fb.SizeBytes, fb.DetectedMime)
-		if err != nil {
-			return nil, "DB_ERROR", "Failed to register storage blob", http.StatusInternalServerError
-		}
-	} else {
-		deduplicated = true
+		return nil, "DB_ERROR", "Failed to register storage blob", http.StatusInternalServerError
 	}
 
 	// Check for existing active node with same case-insensitive name in target folder
@@ -791,17 +783,24 @@ func (s *Service) commitFinalizedBlobToVFS(
 			return nil, "NAME_CONFLICT", fmt.Sprintf("An item named %q already exists in this folder", desiredName), http.StatusConflict
 		}
 		if conflictPolicy == "overwrite" && existingType == "file" && existingBlobID != nil {
-			// Archive current file blob into node_versions (blob ref_count stays intact!)
+			// Archive current file blob into node_versions. Its blob stays in use, so ref_count is
+			// unchanged and its bytes stay counted: only the new content adds to the quota.
 			_, err = tx.Exec(ctx, `
 				INSERT INTO node_versions (node_id, version_num, blob_id, size_bytes, sha256_hex, created_by)
 				VALUES ($1, $2, $3, $4, $5, $6)
-				ON CONFLICT (node_id, version_num) DO NOTHING
 			`, existingID, existingVersion, *existingBlobID, existingSize, existingSHA, actor.UserID)
 			if err != nil {
 				return nil, "DB_ERROR", "Failed to archive previous file version", http.StatusInternalServerError
 			}
 
-			quotaDelta = fb.SizeBytes - existingSize
+			if settingsErr == nil {
+				freed, err := storage.PruneVersionsTx(ctx, tx, existingID, settings.MaxFileVersions)
+				if err != nil {
+					return nil, "DB_ERROR", "Failed to remove old file versions", http.StatusInternalServerError
+				}
+				quotaDelta -= freed
+			}
+
 			newVer := existingVersion + 1
 			err = tx.QueryRow(ctx, `
 				UPDATE nodes
@@ -856,37 +855,11 @@ func (s *Service) commitFinalizedBlobToVFS(
 		}
 	}
 
-	// Enforce & update quota transactionally
-	if spaceType == "personal" && ownerID != nil {
-		var quota, used int64
-		if err := tx.QueryRow(ctx, `SELECT quota_bytes, used_bytes FROM users WHERE id = $1 FOR UPDATE`, *ownerID).Scan(&quota, &used); err != nil {
-			return nil, "DB_ERROR", "Failed to lock user quota", http.StatusInternalServerError
-		}
-		if quotaDelta > 0 && quota > 0 && used+quotaDelta > quota {
-			return nil, "QUOTA_EXCEEDED", "Storage quota exceeded", http.StatusInsufficientStorage
-		}
-		newUsed := used + quotaDelta
-		if newUsed < 0 {
-			newUsed = 0
-		}
-		if _, err := tx.Exec(ctx, `UPDATE users SET used_bytes = $2, updated_at = NOW() WHERE id = $1`, *ownerID, newUsed); err != nil {
-			return nil, "DB_ERROR", "Failed to update user quota", http.StatusInternalServerError
-		}
-	} else if spaceType == "team_drive" && teamDriveID != nil {
-		var quota, used int64
-		if err := tx.QueryRow(ctx, `SELECT quota_bytes, used_bytes FROM team_drives WHERE id = $1 FOR UPDATE`, *teamDriveID).Scan(&quota, &used); err != nil {
-			return nil, "DB_ERROR", "Failed to lock Team Drive quota", http.StatusInternalServerError
-		}
-		if quotaDelta > 0 && quota > 0 && used+quotaDelta > quota {
-			return nil, "QUOTA_EXCEEDED", "Team Drive storage quota exceeded", http.StatusInsufficientStorage
-		}
-		newUsed := used + quotaDelta
-		if newUsed < 0 {
-			newUsed = 0
-		}
-		if _, err := tx.Exec(ctx, `UPDATE team_drives SET used_bytes = $2, updated_at = NOW() WHERE id = $1`, *teamDriveID, newUsed); err != nil {
-			return nil, "DB_ERROR", "Failed to update Team Drive quota", http.StatusInternalServerError
-		}
+	space := storage.Space{Type: spaceType, OwnerID: ownerID, TeamDriveID: teamDriveID}
+	if err := storage.AddUsageTx(ctx, tx, space, quotaDelta); errors.Is(err, storage.ErrQuotaExceeded) {
+		return nil, "QUOTA_EXCEEDED", "Storage quota exceeded", http.StatusInsufficientStorage
+	} else if err != nil {
+		return nil, "DB_ERROR", "Failed to update storage quota", http.StatusInternalServerError
 	}
 
 	if sessionID != nil {
@@ -900,13 +873,10 @@ func (s *Service) commitFinalizedBlobToVFS(
 		}
 	}
 
+	// A failed commit may still have gone through, so from here on only a redundant copy is deleted.
+	unused = shared
 	if err := tx.Commit(ctx); err != nil {
 		return nil, "DB_ERROR", "Failed to commit uploaded file", http.StatusInternalServerError
-	}
-
-	// If physical content was deduplicated against an existing blob, remove the newly staged file copy!
-	if deduplicated {
-		_ = s.engine.DeleteBlob(fb.StorageKey)
 	}
 
 	resultNode.EffectivePermission = access.LevelEditor

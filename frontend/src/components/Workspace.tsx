@@ -603,7 +603,13 @@ export const Workspace: React.FC<{
       )}
       {previewId && <FilePreviewModal nodeId={previewId} onClose={() => setPreviewId(null)} actions={actions} />}
       {versionsId && (
-        <VersionHistoryDrawer nodeId={versionsId} revision={revision} onClose={() => setVersionsId(null)} onChanged={refresh} />
+        <VersionHistoryDrawer
+          nodeId={versionsId}
+          revision={revision}
+          keepVersions={capabilities.max_file_versions}
+          onClose={() => setVersionsId(null)}
+          onChanged={refresh}
+        />
       )}
       {share && (
         <ShareModal

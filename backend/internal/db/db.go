@@ -20,12 +20,15 @@ import (
 	"hermes/backend/migrations"
 )
 
+const defaultMaxFileVersions = 5
+
 type RuntimeSettings struct {
 	AllowedCIDRs          string `json:"allowed_cidrs"`
 	MaxUploadSizeBytes    int64  `json:"max_upload_size_bytes"`
 	DefaultUserQuotaBytes int64  `json:"default_user_quota_bytes"`
 	TrashRetentionDays    int    `json:"trash_retention_days"`
 	DefaultConflictPolicy string `json:"default_conflict_policy"`
+	MaxFileVersions       int    `json:"max_file_versions"` // old versions kept per file
 }
 
 func ConnectAndMigrate(ctx context.Context, cfg *config.Config) (*pgxpool.Pool, error) {
@@ -118,6 +121,7 @@ func seedDefaults(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config) e
 		DefaultUserQuotaBytes: cfg.DefaultUserQuotaBytes,
 		TrashRetentionDays:    cfg.TrashRetentionDays,
 		DefaultConflictPolicy: "auto_rename",
+		MaxFileVersions:       defaultMaxFileVersions,
 	}
 	rawJSON, err := json.Marshal(defaultSettings)
 	if err != nil {
@@ -178,6 +182,7 @@ func LoadRuntimeSettings(ctx context.Context, pool *pgxpool.Pool, cfg *config.Co
 		DefaultUserQuotaBytes: cfg.DefaultUserQuotaBytes,
 		TrashRetentionDays:    cfg.TrashRetentionDays,
 		DefaultConflictPolicy: "auto_rename",
+		MaxFileVersions:       defaultMaxFileVersions,
 	}
 
 	var raw []byte
@@ -203,6 +208,9 @@ func LoadRuntimeSettings(ctx context.Context, pool *pgxpool.Pool, cfg *config.Co
 	}
 	if out.DefaultConflictPolicy == "" {
 		out.DefaultConflictPolicy = "auto_rename"
+	}
+	if out.MaxFileVersions <= 0 {
+		out.MaxFileVersions = fallback.MaxFileVersions
 	}
 	return out, nil
 }

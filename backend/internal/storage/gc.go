@@ -16,6 +16,7 @@ import (
 type GCStats struct {
 	ExpiredUploadsCleaned int   `json:"expired_uploads_cleaned"`
 	ExpiredTrashPurged    int   `json:"expired_trash_purged"`
+	FilesPruned           int   `json:"files_pruned"`
 	OrphanBlobsDeleted    int   `json:"orphan_blobs_deleted"`
 	BytesReclaimed        int64 `json:"bytes_reclaimed"`
 }
@@ -49,10 +50,11 @@ func (gc *GarbageCollector) StartBackgroundLoop(ctx context.Context, interval ti
 				stats, err := gc.RunOnce(ctx)
 				if err != nil {
 					slog.Warn("background storage GC encountered error", "err", err)
-				} else if stats.ExpiredUploadsCleaned > 0 || stats.ExpiredTrashPurged > 0 || stats.OrphanBlobsDeleted > 0 {
+				} else if stats.ExpiredUploadsCleaned > 0 || stats.ExpiredTrashPurged > 0 || stats.FilesPruned > 0 || stats.OrphanBlobsDeleted > 0 {
 					slog.Info("background storage GC completed",
 						"expired_uploads", stats.ExpiredUploadsCleaned,
 						"purged_trash", stats.ExpiredTrashPurged,
+						"files_pruned", stats.FilesPruned,
 						"deleted_blobs", stats.OrphanBlobsDeleted,
 						"bytes_reclaimed", stats.BytesReclaimed,
 					)
@@ -88,7 +90,7 @@ func (gc *GarbageCollector) RunOnce(ctx context.Context) (GCStats, error) {
 	}
 
 	// 2. Auto-purge trashed roots older than configured retention days
-	rt, _ := db.LoadRuntimeSettings(ctx, gc.pool, gc.cfg)
+	rt, settingsErr := db.LoadRuntimeSettings(ctx, gc.pool, gc.cfg)
 	retentionDays := rt.TrashRetentionDays
 	if retentionDays <= 0 {
 		retentionDays = 30
@@ -119,12 +121,58 @@ func (gc *GarbageCollector) RunOnce(ctx context.Context) (GCStats, error) {
 		}
 	}
 
-	// 3. Delete unreferenced physical blobs (ref_count <= 0)
+	// 3. Drop old versions over the limit, which may have been lowered since they were made.
+	// Never on fallback settings: they could be stricter than what the administrator chose.
+	if settingsErr == nil {
+		stats.FilesPruned = gc.pruneVersions(ctx, rt.MaxFileVersions)
+	}
+
+	// 4. Delete unreferenced physical blobs (ref_count <= 0)
 	deletedCount, reclaimedBytes, err := gc.ReapUnreferencedBlobs(ctx)
 	stats.OrphanBlobsDeleted = deletedCount
 	stats.BytesReclaimed = reclaimedBytes
 
 	return stats, err
+}
+
+func (gc *GarbageCollector) pruneVersions(ctx context.Context, keep int) int {
+	rows, err := gc.pool.Query(ctx, `
+		SELECT node_id FROM node_versions GROUP BY node_id HAVING COUNT(*) > $1 LIMIT 500
+	`, keep)
+	if err != nil {
+		return 0
+	}
+	nodeIDs, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+	if err != nil {
+		return 0
+	}
+
+	pruned := 0
+	for _, id := range nodeIDs {
+		err := pgx.BeginFunc(ctx, gc.pool, func(tx pgx.Tx) error {
+			if err := LockReferences(ctx, tx); err != nil {
+				return err
+			}
+			var space Space
+			err := tx.QueryRow(ctx, `
+				SELECT space_type, owner_id, team_drive_id FROM nodes WHERE id = $1 FOR UPDATE
+			`, id).Scan(&space.Type, &space.OwnerID, &space.TeamDriveID)
+			if err != nil {
+				return err
+			}
+			freed, err := PruneVersionsTx(ctx, tx, id, keep)
+			if err != nil {
+				return err
+			}
+			return AddUsageTx(ctx, tx, space, -freed)
+		})
+		if err != nil {
+			slog.Warn("could not prune old versions", "node", id, "err", err)
+			continue
+		}
+		pruned++
+	}
+	return pruned
 }
 
 func (gc *GarbageCollector) ReapUnreferencedBlobs(ctx context.Context) (int, int64, error) {
@@ -182,6 +230,9 @@ func PurgeNodeSubtree(ctx context.Context, pool *pgxpool.Pool, rootNodeID uuid.U
 }
 
 func PurgeNodeSubtreeTx(ctx context.Context, tx pgx.Tx, rootNodeID uuid.UUID) error {
+	if err := LockReferences(ctx, tx); err != nil {
+		return err
+	}
 	var (
 		spaceType   string
 		ownerID     *uuid.UUID
@@ -197,9 +248,27 @@ func PurgeNodeSubtreeTx(ctx context.Context, tx pgx.Tx, rootNodeID uuid.UUID) er
 		return err
 	}
 
-	// Calculate total active file bytes in the subtree and collect all blob reference counts
-	// across BOTH active nodes and historical node_versions.
-	var activeBytes int64
+	// Lock every item first, so no upload or version clean-up can change the subtree between
+	// counting what it uses and deleting it.
+	if _, err := tx.Exec(ctx, `
+		SELECT id FROM nodes
+		WHERE id IN (
+			WITH RECURSIVE sub AS (
+				SELECT id FROM nodes WHERE id = $1
+				UNION ALL
+				SELECT c.id FROM nodes c JOIN sub s ON c.parent_id = s.id
+			)
+			SELECT id FROM sub
+		)
+		ORDER BY id
+		FOR UPDATE
+	`, rootNodeID); err != nil {
+		return err
+	}
+
+	// Add up the bytes counted towards quota and collect all blob reference counts,
+	// across BOTH current files and historical node_versions.
+	var usedBytes int64
 	err = tx.QueryRow(ctx, `
 		WITH RECURSIVE sub AS (
 			SELECT id, node_type, size_bytes
@@ -210,9 +279,11 @@ func PurgeNodeSubtreeTx(ctx context.Context, tx pgx.Tx, rootNodeID uuid.UUID) er
 			FROM nodes c
 			JOIN sub s ON c.parent_id = s.id
 		)
-		SELECT COALESCE(SUM(size_bytes) FILTER (WHERE node_type = 'file'), 0)
-		FROM sub
-	`, rootNodeID).Scan(&activeBytes)
+		SELECT (
+			COALESCE((SELECT SUM(size_bytes) FROM sub WHERE node_type = 'file'), 0)
+			+ COALESCE((SELECT SUM(v.size_bytes) FROM node_versions v JOIN sub s ON s.id = v.node_id), 0)
+		)::bigint
+	`, rootNodeID).Scan(&usedBytes)
 	if err != nil {
 		return err
 	}
@@ -268,25 +339,5 @@ func PurgeNodeSubtreeTx(ctx context.Context, tx pgx.Tx, rootNodeID uuid.UUID) er
 		}
 	}
 
-	// Reclaim logical storage quota
-	if activeBytes > 0 {
-		if spaceType == "personal" && ownerID != nil {
-			_, err = tx.Exec(ctx, `
-				UPDATE users
-				SET used_bytes = GREATEST(0, used_bytes - $2), updated_at = NOW()
-				WHERE id = $1
-			`, *ownerID, activeBytes)
-		} else if spaceType == "team_drive" && teamDriveID != nil {
-			_, err = tx.Exec(ctx, `
-				UPDATE team_drives
-				SET used_bytes = GREATEST(0, used_bytes - $2), updated_at = NOW()
-				WHERE id = $1
-			`, *teamDriveID, activeBytes)
-		}
-		if err != nil {
-			return err
-		}
-	}
-
-	return nil
+	return AddUsageTx(ctx, tx, Space{Type: spaceType, OwnerID: ownerID, TeamDriveID: teamDriveID}, -usedBytes)
 }

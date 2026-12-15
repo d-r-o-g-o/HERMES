@@ -277,6 +277,7 @@ func (s *Service) HandleMe(w http.ResponseWriter, r *http.Request) {
 			"max_upload_size_bytes":   rtSettings.MaxUploadSizeBytes,
 			"default_conflict_policy": rtSettings.DefaultConflictPolicy,
 			"trash_retention_days":    rtSettings.TrashRetentionDays,
+			"max_file_versions":       rtSettings.MaxFileVersions,
 		},
 	})
 }

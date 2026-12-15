@@ -153,3 +153,7 @@ export function permissionRank(perm?: string): number {
       return 0;
   }
 }
+
+export function plural(count: number, noun: string): string {
+  return `${count.toLocaleString()} ${noun}${count === 1 ? '' : 's'}`;
+}
